@@ -1,0 +1,8 @@
+{
+  "name": "refresh-order-guard",
+  "version": "0.1.0",
+  "description": "Denies a session hand-writing a refresh ORDER job (keyword_plan, pick_options, pick_ready, link_check, draft_*) to done or writing an output onto it, and asks when a board message carries a heading list for a run (LC-2683). Order keys are read from refresh-spine/work_lists.json. Shadow (notes only) through 2026-12-04.",
+  "author": {
+    "name": "Brand Bridge Media"
+  }
+}

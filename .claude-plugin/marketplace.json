@@ -120,6 +120,11 @@
       "description": "Denies starting refresh-run.yml any way but the github-dispatch bridge, so dispatch-watch follows every refresh run (LC-1902, LC-1975)."
     },
     {
+      "name": "refresh-order-guard",
+      "source": "./claude-mods/refresh-order-guard",
+      "description": "Denies a session hand-writing a refresh ORDER job (keyword_plan, pick_options, pick_ready, link_check, draft_*) to done or writing an output onto it; the answer comes only from the owning program on its order (LC-2683, LC-2682). Asks when a board message carries a heading list for a run. Shadow (notes only) through 2026-12-04, then enforces."
+    },
+    {
       "name": "workflow-run-watch",
       "source": "./claude-mods/workflow-run-watch",
       "description": "After a GitHub MCP actions_run_trigger start or re-run, polls the run every minute and wakes the session when it finishes (flagging a finish under 2 minutes), never registers, or runs long."
