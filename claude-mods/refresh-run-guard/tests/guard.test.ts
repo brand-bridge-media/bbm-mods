@@ -454,3 +454,38 @@ test('LCH-745: a v2_s6 draft-copy findings merge is allowed, near misses are den
   // The deny now names the one allowed shape, so a session can correct itself instead of stalling.
   expect(await sql(`update refresh_run_sections set findings = '{}' where run_id = '${RUN}'`)).toContain("section_key = 'v2_s6'")
 })
+
+// Rule 6 (LC-2751, operator decision 2026-12-04): a staging-only site publish is allowed; livingcozy.com is not.
+test('rule 6 allows a livingcozy.webflow.io-only publish and nothing wider', async ($, on) => {
+  passthrough(on)
+  on('tool.check', () => ({ decision: 'allow' }) as any)
+  const SITES = 'mcp__4f1c2a9e-uuid__data_sites_tool'
+  const SITE = '5e93308a06600f304cd7d4d7'
+  const pub = (body: object, extra: object[] = []) => ({ tool: SITES, actions: [{ label: 'stage', publish_site: body }, ...extra] })
+  const call = async (p: object) => ((await $.tool.call(p as any)) as any)
+  const chk = async (p: object) => ((await $.tool.check({ tool: SITES, input: { actions: (p as any).actions } } as any)) as any)
+
+  const ok = await call(pub({ site_id: SITE, publishToWebflowSubdomain: true }))
+  expect(ok.deny).toBeUndefined()
+  expect(JSON.stringify(ok.context)).toContain('Staging-only publish allowed')
+  expect((await call(pub({ site_id: SITE, publishToWebflowSubdomain: true, customDomains: [] }))).deny).toBeUndefined()
+  expect((await chk(pub({ site_id: SITE, publishToWebflowSubdomain: true }))).decision).not.toBe('deny')
+
+  for (const bad of [
+    pub({ site_id: SITE, publishToWebflowSubdomain: true, customDomains: ['livingcozy.com'] }),
+    pub({ site_id: SITE, publishToWebflowSubdomain: true, customDomains: ['www.livingcozy.com'] }),
+    pub({ site_id: SITE, publishToWebflowSubdomain: false }),
+    pub({ site_id: SITE }),
+    pub({ site_id: SITE, customDomains: ['livingcozy.com'] }),
+    pub({ site_id: SITE, publishToWebflowSubdomain: true, pageId: '63c720f9347c2139b248e552' }),
+    pub({ site_id: 'aaaaaaaaaaaaaaaaaaaaaaaa', publishToWebflowSubdomain: true }),
+    pub({ site_id: SITE, publishToWebflowSubdomain: 'true' }),
+    pub({ site_id: SITE, publishToWebflowSubdomain: true }, [{ label: 'again', publish_site: { site_id: SITE, customDomains: ['livingcozy.com'] } }]),
+    { tool: SITES, actions: [{ publish_site: { site_id: SITE, publishToWebflowSubdomain: true }, get_site: { site_id: SITE } }] },
+  ]) {
+    expect((await call(bad)).deny).toContain('human click')
+    expect((await chk(bad)).decision).toBe('deny')
+  }
+  // A Bash publish to staging stays denied: the MCP call is the one door.
+  expect((await call({ tool: 'Bash', command: `curl -X POST https://api.webflow.com/v2/sites/${SITE}/publish -d '{"publishToWebflowSubdomain":true}'` })).deny).toContain('human click')
+})

@@ -531,6 +531,33 @@ function clearsLink(input: unknown): boolean {
     w.collection === PRODUCTS_COLLECTION && 'product-link' in w.fd && (w.fd['product-link'] === null || w.fd['product-link'] === '')))
 }
 
+// ---------- rule 6: any session may publish to livingcozy.webflow.io only (LC-2751) ----
+// Why: operator decision (2026-12-04, LC-2751, answered on a decision card): Claude may publish the site to its
+// Webflow STAGING subdomain (livingcozy.webflow.io), so a session or the engine reads the real rendered page before
+// asking the operator to review. Staging is not the live site, and a staging-only publish has needed no per-run yes
+// since 2026-10-08 (LC-1753, staging_render.py). The live domain stays a human click. The allowed shape is exactly
+// ONE action, `publish_site` (plus `label`) on the Living Cozy site, with publishToWebflowSubdomain true,
+// customDomains absent or empty, and no pageId or any other key. Anything naming a custom domain stays denied.
+// Bash publishes stay denied (rule 2): the MCP call is the one door, because its payload can be read whole.
+const LIVING_COZY_SITE = '5e93308a06600f304cd7d4d7'
+export function stagingPublishOnly(input: unknown): boolean {
+  const actions = actionsOf(input)
+  if (actions.length !== 1) return false
+  const a = actions[0]
+  const keys = Object.keys(a).filter(k => k !== 'label')
+  if (keys.length !== 1 || keys[0] !== 'publish_site') return false
+  const b = a.publish_site
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return false
+  if (Object.keys(b).some(k => k !== 'site_id' && k !== 'publishToWebflowSubdomain' && k !== 'customDomains')) return false
+  if (b.site_id !== LIVING_COZY_SITE) return false
+  if (b.publishToWebflowSubdomain !== true) return false
+  if ('customDomains' in b && !(Array.isArray(b.customDomains) && b.customDomains.length === 0)) return false
+  return true
+}
+const STAGING_NOTE =
+  'Staging-only publish allowed (LC-2751): livingcozy.webflow.io, never livingcozy.com. ' +
+  'Before reading the page, wait until its "Last Published" stamp is after your last write (the staging CDN lags).'
+
 // ---------- rule 5: Catalog & Prices may publish Products and Brands (LC-2297) ----
 //
 // Why: operator decision (2026-11-19, repeated 2026-11-20) that Catalog & Prices (LC-429) publishes the
@@ -991,6 +1018,12 @@ export const register: Register = on => {
       return { deny: say($, `unrecognized Webflow action (${unknown.join(', ')}); it is neither a known read nor a known write, so it cannot be examined.`) }
     }
     const keys = publishKeys(e)
+    if (keys.length && stagingPublishOnly(e)) {
+      // Rule 6: staging subdomain only. The result goes back as is, plus a note to wait for the stamp.
+      const ranStage: any = await next(e)
+      if (ranStage.deny !== undefined) return ranStage
+      return { ...ranStage, context: [...(ranStage.context ?? []), say($, STAGING_NOTE)] }
+    }
     const catalog = keys.length ? catalogPublishItems(e) : null
     if (catalog) {
       // Rule 5: a Products / Brands publish goes out only on a PASS receipt for every item.
@@ -1086,6 +1119,8 @@ export const register: Register = on => {
     const keys = publishKeys(e.input)
     // Rule 5: a Products / Brands publish is judged in tool.call, where the readiness check runs.
     if (keys.length && catalogPublishItems(e.input)) return next(e)
+    // Rule 6: a staging-subdomain-only site publish (LC-2751).
+    if (keys.length && stagingPublishOnly(e.input)) return next(e)
     if (keys.length) {
       const miss = catalogNearMiss(e.input)
       if (miss) return { decision: 'deny', reason: say($, nearMissDeny(keys, miss)) }
