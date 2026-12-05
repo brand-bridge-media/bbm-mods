@@ -80,6 +80,10 @@ STEP_TIMEOUT = 8
 
 RULE_KEYS = ("new_ok", "append_ok", "derived")
 DISPATCH_TRIGGERS = {"workflow_dispatch", "workflow_call"}
+# dispatch_leaf (LC-2209, ci-speed board request 602): the any-workflow widening of dispatch_only. Only a manual
+# trigger counts, so a reusable workflow other workflows call (workflow_call, e.g. worker-canary-deploy.yml under 13
+# deploy-* callers) never passes, and file names in the rule's `refuse` list (deploy, migration, rotation) stay gated.
+LEAF_TRIGGERS = {"workflow_dispatch"}
 
 
 def load_rules(path: str = PATHS_FILE) -> dict:
@@ -94,11 +98,15 @@ def load_rules(path: str = PATHS_FILE) -> dict:
             v = r.get(k)
             if not isinstance(v, list) or not all(isinstance(p, str) and p for p in v):
                 raise ValueError(f"paths.json: {name}.{k} must be a list of non-empty strings")
+        if "not_gated" in r:
+            v = r["not_gated"]
+            if not isinstance(v, list) or not all(isinstance(p, str) and p for p in v):
+                raise ValueError(f"paths.json: {name}.not_gated must be a list of non-empty strings")
         for k in RULE_KEYS:
             if not isinstance(r.get(k), dict):
                 raise ValueError(f"paths.json: {name}.{k} must be an object")
         for pat, cfg in list(r["new_ok"].items()) + list(r["append_ok"].items()):
-            if not isinstance(cfg, dict) or cfg.get("rule") not in ("dispatch_only", "lines", "selftest_block", "json_grow"):
+            if not isinstance(cfg, dict) or cfg.get("rule") not in ("dispatch_only", "dispatch_leaf", "lines", "selftest_block", "json_grow"):
                 raise ValueError(f"paths.json: {name} {pat}: unknown rule")
     return data
 
@@ -123,6 +131,20 @@ def repo_rules(rules: dict, owner: str, repo: str) -> dict:
 
 def _match(path: str, patterns) -> bool:
     return any(fnmatch.fnmatchcase(path, p) for p in patterns)
+
+
+def _gated(path: str, r: dict) -> bool:
+    """On the gate list and not carved out by `not_gated` (LC-2209: operator mail, report and monitor scripts that
+    never change how a PR is tested, merged or deployed; the 2026-12-04 read counted ~23 such false alarms in 55)."""
+    return _match(path, r["gate"]) and not _match(path, r.get("not_gated") or [])
+
+
+def _rule_cfg(path: str, status: str, r: dict) -> dict | None:
+    """The pass rule for this change, if any. A dispatch_leaf rule whose `refuse` names this file is no rule at all."""
+    cfg = _rule_for(path, r["new_ok"]) if status == "A" else _rule_for(path, r["append_ok"]) if status == "M" else None
+    if cfg and cfg.get("rule") == "dispatch_leaf" and _match(os.path.basename(path), cfg.get("refuse") or []):
+        return None
+    return cfg
 
 
 def _rule_for(path: str, mapping: dict) -> dict | None:
@@ -235,6 +257,8 @@ def _append_passes(cfg: dict, c: dict) -> bool:
         return json_grow(c.get("base_text"), c.get("head_text"), cfg)
     if rule == "dispatch_only":
         return dispatch_edit(c.get("base_text"), c.get("head_text"))
+    if rule == "dispatch_leaf":
+        return dispatch_edit(c.get("base_text"), c.get("head_text"), LEAF_TRIGGERS)
     return False
 
 
@@ -259,7 +283,7 @@ def runs_on(lines: list[str]) -> list[str]:
     return sorted(out)
 
 
-def dispatch_edit(base_text, head_text) -> bool:
+def dispatch_edit(base_text, head_text, allowed=DISPATCH_TRIGGERS) -> bool:
     """An edit to a dispatch-only workflow that keeps it dispatch-only and keeps its runners (LC-2207 replay
     2026-11-24: 20 of 71 would-denies were a feature's own test-*/run-* job edited in place). New triggers or a
     changed `runs-on` (runner capacity) stay gated; production-write risk is T2 and independent review, not this gate.
@@ -271,13 +295,13 @@ def dispatch_edit(base_text, head_text) -> bool:
     rb = runs_on(base)
     # No runs-on line on either side proves nothing about runners (a reusable-workflow call, or no jobs at all), so it
     # fails closed rather than counting "none == none" as unchanged (independent review on PR #4626).
-    return bool(tb) and bool(th) and tb <= DISPATCH_TRIGGERS and th <= DISPATCH_TRIGGERS and bool(rb) and rb == runs_on(head)
+    return bool(tb) and bool(th) and tb <= allowed and th <= allowed and bool(rb) and rb == runs_on(head)
 
 
 def _new_passes(cfg: dict, c: dict) -> bool:
-    if cfg["rule"] == "dispatch_only":
+    if cfg["rule"] in ("dispatch_only", "dispatch_leaf"):
         t = workflow_triggers(c.get("added") or [])
-        return bool(t) and t <= DISPATCH_TRIGGERS
+        return bool(t) and t <= (DISPATCH_TRIGGERS if cfg["rule"] == "dispatch_only" else LEAF_TRIGGERS)
     return False
 
 
@@ -288,12 +312,12 @@ def gated_changes(changes: list[dict], r: dict) -> list[str]:
     out = []
     for c in changes:
         path, status = c["path"], c["status"]
-        if not _match(path, r["gate"]):
+        if not _gated(path, r):
             continue
         gen = (r["derived"].get(path) or {}).get("generator")
         if gen and gen not in paths:
             continue  # generated output: its inputs are judged on their own, and `quick` refuses a hand edit
-        cfg = _rule_for(path, r["new_ok"]) if status == "A" else _rule_for(path, r["append_ok"]) if status == "M" else None
+        cfg = _rule_cfg(path, status, r)
         if cfg and (_new_passes(cfg, c) if status == "A" else _append_passes(cfg, c)):
             continue
         out.append(path)
@@ -302,10 +326,10 @@ def gated_changes(changes: list[dict], r: dict) -> list[str]:
 
 def needs_content(path: str, status: str, r: dict) -> tuple[bool, bool]:
     """(read the hunks, read the base and head text) for this file under these rules."""
-    if not _match(path, r["gate"]):
+    if not _gated(path, r):
         return False, False
-    cfg = _rule_for(path, r["new_ok"]) if status == "A" else _rule_for(path, r["append_ok"]) if status == "M" else None
-    return bool(cfg), bool(cfg and (cfg["rule"] == "json_grow" or (status == "M" and cfg["rule"] == "dispatch_only")))
+    cfg = _rule_cfg(path, status, r)
+    return bool(cfg), bool(cfg and (cfg["rule"] == "json_grow" or (status == "M" and cfg["rule"] in ("dispatch_only", "dispatch_leaf"))))
 
 
 def payload_rules(payload: dict, rules: dict) -> dict:
@@ -897,6 +921,56 @@ def _selftest() -> int:
     check("content: text for a json_grow file", needs_content("scripts/ci/risk_tiers.json", "M", infra), (True, True))
     check("content: nothing for a plain gated file", needs_content(".github/workflows/deploy.yml", "M", infra), (False, False))
     check("content: nothing for an ungated file", needs_content("README.md", "M", infra), (False, False))
+    # LC-2209 (board request 602): not_gated carve-outs and the dispatch_leaf widening.
+    check("not_gated: operator mail script passes", gated_changes([ch("scripts/ci/needs_you_mail.py")], infra), [])
+    check("not_gated: incident_mail_* glob passes", gated_changes([ch("scripts/ci/incident_mail_gate.py")], infra), [])
+    check("not_gated: a desk doc passes", gated_changes([ch("scripts/ci/lch600_review_desk.md")], infra), [])
+    check("not_gated: merge tick still gated", gated_changes([ch("scripts/ci/trunk_admit.py")], infra), ["scripts/ci/trunk_admit.py"])
+    check("not_gated: no content read", needs_content("scripts/ci/needs_you_mail.py", "M", infra), (False, False))
+    check("not_gated: absent key is no carve-out", gated_changes([ch("a.py")], {"gate": ["*"], "new_ok": {}, "append_ok": {},
+          "derived": {}}), ["a.py"])
+    leaf_new = ["on:", "  workflow_dispatch: {}", "jobs:", "  j:", "    runs-on: x"]
+    called = ["on:", "  workflow_call: {}", "jobs:", "  j:", "    runs-on: x"]
+    pushed = ["on:", "  workflow_dispatch: {}", "  push:", "    branches: [main]", "jobs:", "  j:", "    runs-on: x"]
+    check("leaf: new dispatch-only email-routing-setup.yml passes (request 602)",
+          gated_changes([ch(".github/workflows/email-routing-setup.yml", "A", added=leaf_new)], infra), [])
+    check("leaf: new manual-only workflow passes", gated_changes([ch(".github/workflows/app-tool.yml", "A", added=leaf_new)],
+          infra), [])
+    check("leaf: new reusable (workflow_call) workflow gated",
+          gated_changes([ch(".github/workflows/app-tool.yml", "A", added=called)], infra), [".github/workflows/app-tool.yml"])
+    check("leaf: new push-triggered workflow gated",
+          gated_changes([ch(".github/workflows/app-tool.yml", "A", added=pushed)], infra), [".github/workflows/app-tool.yml"])
+    check("leaf: new deploy-* manual workflow gated (refuse)",
+          gated_changes([ch(".github/workflows/deploy-x.yml", "A", added=leaf_new)], infra), [".github/workflows/deploy-x.yml"])
+    check("leaf: run-* keeps its older dispatch_only rule, refuse list not applied",
+          gated_changes([ch(".github/workflows/run-db-migration-fix.yml", "A", added=leaf_new)], infra) != [], False)
+    check("leaf: new rotate-* workflow gated (refuse)",
+          gated_changes([ch(".github/workflows/rotate-key.yml", "A", added=leaf_new)], infra), [".github/workflows/rotate-key.yml"])
+    base_leaf = "\n".join(leaf_new)
+    check("leaf: manual-only edit, runners same, passes", gated_changes([ch(".github/workflows/app-tool.yml", added=["y"],
+          base=base_leaf, head=base_leaf + "\n# note")], infra), [])
+    check("leaf: edit adding workflow_call gated", gated_changes([ch(".github/workflows/app-tool.yml", added=["y"],
+          base=base_leaf, head="\n".join(called))], infra), [".github/workflows/app-tool.yml"])
+    check("leaf: edit of a reusable workflow gated", gated_changes([ch(".github/workflows/worker-canary-deploy.yml",
+          added=["y"], base="\n".join(called), head="\n".join(called) + "\n# n")], infra),
+          [".github/workflows/worker-canary-deploy.yml"])
+    check("leaf: edit changing runners gated", gated_changes([ch(".github/workflows/app-tool.yml", added=["y"],
+          base=base_leaf, head=base_leaf.replace("runs-on: x", "runs-on: y"))], infra), [".github/workflows/app-tool.yml"])
+    check("leaf: needs base and head text", needs_content(".github/workflows/app-tool.yml", "M", infra), (True, True))
+    check("leaf: refused name reads nothing", needs_content(".github/workflows/deploy-x.yml", "M", infra), (False, False))
+    check("leaf: test-* keeps dispatch_only (workflow_call ok)",
+          gated_changes([ch(".github/workflows/test-x.yml", "A", added=called)], infra), [])
+    lane = {"_doc": "d", "on_ops": ["a"], "ops_callees": [], "ops_dispatched": ["b"], "pending": [], "exempt": {"k": "v"}}
+
+    def lane_change(**kw):
+        return [ch("infra/ops-lane.json", added=["x"], base=json.dumps(lane), head=json.dumps(dict(lane, **kw)))]
+    check("ops-lane: on_ops grows, passes", gated_changes(lane_change(on_ops=["a", "c"]), infra), [])
+    check("ops-lane: ops_dispatched grows, passes", gated_changes(lane_change(ops_dispatched=["b", "d"]), infra), [])
+    check("ops-lane: exempt grows, gated", gated_changes(lane_change(exempt={"k": "v", "j": "w"}), infra), ["infra/ops-lane.json"])
+    check("ops-lane: on_ops shrinks, gated", gated_changes(lane_change(on_ops=[]), infra), ["infra/ops-lane.json"])
+    check("merge routes: fast_scheduled_workflows growth still gated", gated_changes([ch("scripts/ci/merge_routes.json",
+          added=["x"], base='{"fast_scheduled_workflows": []}', head='{"fast_scheduled_workflows": ["a"]}')], infra),
+          ["scripts/ci/merge_routes.json"])
     check("new file outside new_ok gated", gated_changes([ch("scripts/ci/new_gate.py", "A")], infra), ["scripts/ci/new_gate.py"])
     check("wrangler.toml gated", gated_changes([ch("cloudflare-workers/link/wrangler.toml")], infra),
           ["cloudflare-workers/link/wrangler.toml"])
@@ -1249,7 +1323,9 @@ def _selftest() -> int:
                             ("rule map as a list", dict(good, default=dict(good["default"], new_ok=[]))),
                             ("unknown rule", dict(good, default=dict(good["default"], append_ok={"x": {"rule": "maybe"}}))),
                             ("bad shadow_until", dict(good, shadow_until="next week")),
-                            ("repo missing a key", dict(good, repos={"o/r": {"gate": []}}))):
+                            ("repo missing a key", dict(good, repos={"o/r": {"gate": []}})),
+                            ("empty not_gated pattern", dict(good, default=dict(good["default"], not_gated=[""]))),
+                            ("not_gated not a list", dict(good, default=dict(good["default"], not_gated="x")))):
             f = os.path.join(td, "p.json")
             with open(f, "w") as fh:
                 json.dump(data, fh)

@@ -75,9 +75,11 @@ def plan_shadow_ok(p: dict, today: str | None = None) -> bool:
 
 def asks_plan(rel: str, r: dict) -> bool:
     """True when a change to `rel` is a design the desk should see: gated, and not a registration-only path."""
-    if not gate._match(rel, r["gate"]):
+    if not gate._gated(rel, r):
         return False
-    return not any(gate._rule_for(rel, r[k]) for k in gate.RULE_KEYS)
+    # dispatch_leaf (LC-2209) is a content check on any workflow file, judged at PR time; it is not a
+    # registration-only path, so a workflow edit still needs the desk's plan approval before it is built.
+    return not any((cfg := gate._rule_for(rel, r[k])) and cfg.get("rule") != "dispatch_leaf" for k in gate.RULE_KEYS)
 
 
 def _failed(text: str) -> bool:
@@ -264,6 +266,9 @@ def _selftest() -> int:
 
     # Scope test: same list as the PR gate, registrations and generated files excluded.
     check("scope: a workflow edit asks", asks_plan(".github/workflows/deploy-workers.yml", infra), True)
+    check("scope: a dispatch_leaf workflow still asks", asks_plan(".github/workflows/app-tool.yml", infra), True)
+    check("scope: a not_gated mail script does not ask", asks_plan("scripts/ci/needs_you_mail.py", infra), False)
+    check("scope: test-* registration path does not ask", asks_plan(".github/workflows/test-x.yml", infra), False)
     check("scope: a CI script asks", asks_plan("scripts/ci/merge_route.py", infra), True)
     check("scope: servers asks", asks_plan("infra/servers.json", infra), True)
     check("scope: Trunk config asks", asks_plan(".trunk/trunk.yaml", infra), True)

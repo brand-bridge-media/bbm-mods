@@ -4,7 +4,10 @@
   "mode": "shadow",
   "shadow_until": "2026-12-18",
   "_plan": "LCH-744 (operator decision 2026-11-19: no build without the building permit, enforced from day one, no shadow week): plan-stage half, hooks/plan_stage.py. An edit of a file this list would review (minus new_ok, append_ok and derived paths) is denied until the ci-speed desk has approved the session's PLAN (board verdict accepted or ship_after_fixes, or a stated Skipping LCH-600 review comment; LC-2265 removed the Jira request/feedback path). enforce = deny; shadow = kill switch short of disabling the mod (one note per session, selftest fails after shadow_until).",
-  "plan": {"mode": "enforce", "shadow_until": "2026-11-26"},
+  "plan": {
+    "mode": "enforce",
+    "shadow_until": "2026-11-26"
+  },
   "repos": {
     "brand-bridge-media/bbm-infrastructure": {
       "gate": [
@@ -30,12 +33,37 @@
         "claude-mods/idle-backstop-guard/*",
         "claude-mods/t2-evidence-fill/*"
       ],
+      "not_gated": [
+        "scripts/ci/needs_you_mail.py",
+        "scripts/ci/incident_mail.py",
+        "scripts/ci/incident_mail_*.py",
+        "scripts/ci/mail_fold.py",
+        "scripts/ci/checkin_digest.py",
+        "scripts/ci/proof_waits.py",
+        "scripts/ci/warning_alerts.py",
+        "scripts/ci/stale_stories.py",
+        "scripts/ci/unattended_alerts.py",
+        "scripts/ci/infra_triage.py",
+        "scripts/ci/waiting_on_operator.py",
+        "scripts/ci/mutation_trial_report.py",
+        "scripts/ci/mergify_watchdog.py",
+        "scripts/ci/dropped_event_canary.py",
+        "scripts/ci/*.md"
+      ],
       "new_ok": {
         ".github/workflows/test-*.yml": {
           "rule": "dispatch_only"
         },
         ".github/workflows/run-*.yml": {
           "rule": "dispatch_only"
+        },
+        ".github/workflows/*.yml": {
+          "rule": "dispatch_leaf",
+          "refuse": [
+            "deploy*",
+            "*migration*",
+            "rotate-*"
+          ]
         }
       },
       "append_ok": {
@@ -61,6 +89,22 @@
           "rule": "json_grow",
           "grow": [
             "trimmed_pr_paths"
+          ]
+        },
+        ".github/workflows/*.yml": {
+          "rule": "dispatch_leaf",
+          "refuse": [
+            "deploy*",
+            "*migration*",
+            "rotate-*"
+          ]
+        },
+        "infra/ops-lane.json": {
+          "rule": "json_grow",
+          "grow": [
+            "on_ops",
+            "ops_dispatched",
+            "ops_callees"
           ]
         }
       },
@@ -132,5 +176,6 @@
     "append_ok": {},
     "derived": {},
     "ask_seconds": []
-  }
+  },
+  "_not_gated": "LC-2209 (operator decision 2026-12-05, ci-speed board request 602): a repo's `not_gated` patterns are carved out of its `gate` list: operator mail, report and monitor scripts that never change how a PR is tested, merged or deployed. `.github/workflows/*.yml` passes as dispatch_leaf (manual trigger only, so no reusable workflow_call file; names in `refuse` stay gated). ops-lane.json passes when only on_ops, ops_dispatched or ops_callees grow; `exempt` stays gated. The 2026-12-04 read: 55 would-denies since 11-24, about 23 false alarms. `incident_mail_*` deliberately matches incident_mail_gate.py and incident_mail_policy.py: both are mail only (request 602). A reusable workflow cannot pass dispatch_leaf: GitHub only lets a workflow be called (`uses: ./.github/workflows/<name>`) when it declares `workflow_call`, and that trigger fails the rule, so callers are worked out from the file itself at check time."
 }
