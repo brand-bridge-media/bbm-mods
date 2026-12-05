@@ -223,6 +223,11 @@
       "name": "jira-read-before-write",
       "source": "./claude-mods/jira-read-before-write",
       "description": "Refuses a Jira comment, edit or transition (also via executeWrite / executeDestructive) on a ticket whose comments this session has not read with listJiraIssueComments; the message names the call to make first. Thread twin of the repo hook jira-write-needs-read.py (LC-2118). Fails open."
+    },
+    {
+      "name": "decision-owner-check",
+      "source": "./claude-mods/decision-owner-check",
+      "description": "Separation of duties (LC-2771): shadow note (enforce: refuse once) when a reply or decision card asks the operator for another track's decision; the asker says at most 'Waiting on <track>: <what>'."
     }
   ],
   "description": "Claude Code mods (plugins of function hooks) for Brand Bridge Media sessions; sources live in claude-mods/."

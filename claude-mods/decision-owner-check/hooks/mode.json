@@ -1,0 +1,5 @@
+{
+ "_why": "LC-2771 operating value 1: a guard that does not protect money or a publish logs before it blocks. shadow = a note to the session plus a log line, never a block. enforce = refuse the reply once (an identical second try goes through). off = nothing. Review the shadow notes on review_by, then flip to enforce by PR or cut the mod.",
+ "mode": "shadow",
+ "review_by": "2026-12-19"
+}

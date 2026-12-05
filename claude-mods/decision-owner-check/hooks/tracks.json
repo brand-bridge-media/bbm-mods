@@ -1,0 +1,77 @@
+{
+ "_why": "LC-2771: the tracks this mod knows, copied from infra/track-desks.json (track, name, epic, channel). The mod ships alone through the bbm-mods marketplace, so it carries its own copy; its --selftest compares the two whenever the repo file is reachable, so a drift fails claude-mods CI.",
+ "tracks": [
+  {
+   "track": "tools-services",
+   "name": "Tools & Services",
+   "epic": "LC-2141",
+   "channel": "chan_01NUqj2vSRxkrtiGPtvSRPPF"
+  },
+  {
+   "track": "catalog-prices",
+   "name": "Catalog & Prices",
+   "epic": "LC-429",
+   "channel": "chan_01EZavt7abp2MKc3EdCn6Y4M"
+  },
+  {
+   "track": "refresh-engine",
+   "name": "Refresh Engine",
+   "epic": "LC-1074",
+   "channel": "chan_01SRnejTbFeSmzxv1LfVdGS7"
+  },
+  {
+   "track": "ci-speed",
+   "name": "Deploy and CI speed",
+   "epic": "LC-2484",
+   "channel": "chan_01X82dBTucNXAjnW6H5WVKV5"
+  },
+  {
+   "track": "quality-delivery",
+   "name": "Quality & Delivery",
+   "epic": "LC-2014",
+   "channel": "chan_01Qrkdymq65pS2S6QHasjGCr"
+  },
+  {
+   "track": "analytics",
+   "name": "Analytics",
+   "epic": "LC-290",
+   "channel": "chan_01XZbSrRtg6asKUaetLKRZ3e"
+  },
+  {
+   "track": "lcc",
+   "name": "LCC (Living Cozy Content)",
+   "epic": "LC-2170",
+   "channel": "chan_01AK7fxFPr71q5chZowavUiy"
+  },
+  {
+   "track": "web-apps",
+   "name": "Web Apps",
+   "epic": "LC-369",
+   "channel": "chan_01WU6VT3bmsUJaUgsste179o"
+  },
+  {
+   "track": "seo",
+   "name": "SEO",
+   "epic": "LC-2241",
+   "channel": "chan_0161qmUgxJeRY5LVYD2rd9Yb"
+  },
+  {
+   "track": "affiliate-links",
+   "name": "Affiliate & Links",
+   "epic": "LC-258",
+   "channel": "chan_013Dzg7aZZPsCN9CTStho7JG"
+  },
+  {
+   "track": "incidents",
+   "name": "LCH: Incidents",
+   "epic": "LCH-749",
+   "channel": "chan_01Ajh8NBZnGag7CWx38YeK4i"
+  },
+  {
+   "track": "discounts",
+   "name": "Discounts",
+   "epic": "LC-1997",
+   "channel": "chan_01PjmAQRF3a8j6m9NCog6LAi"
+  }
+ ]
+}
