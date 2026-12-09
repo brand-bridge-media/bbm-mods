@@ -112,9 +112,16 @@ def own_track(payload: dict, all_tracks: list[dict]) -> dict | None:
     path = payload.get("transcript_path") if isinstance(payload.get("transcript_path"), str) else None
     if not path:
         sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-        if re.fullmatch(r"[\w-]{8,}", sid or ""):
-            hits = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl"))
+        if sid:
+            # A session id that is set but malformed or unmatched reads as unknown: guessing a transcript could
+            # name another project's track.
+            hits = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl")) if re.fullmatch(r"[\w-]{8,}", sid) else []
             path = hits[0] if hits else None
+        else:
+            # A mod's subprocess does not inherit CLAUDE_CODE_SESSION_ID (measured live 2026-12-09, LC-2771): the
+            # session's own transcript is the newest top-level one, since it was written to a moment ago.
+            hits = glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl"))
+            path = max(hits, key=os.path.getmtime) if hits else None
     head = payload.get("session_head") if isinstance(payload.get("session_head"), str) else ""
     if not head and path:
         try:
@@ -155,9 +162,12 @@ def find(text: str, own: dict | None, all_tracks: list[dict], card: bool = False
     for s in ask_sentences(text, card):
         if handoff(s):
             continue
+        # A quoted phrase is reported, not asked: "my test line \"X needs your yes\" got the note" (live false
+        # positive 2026-12-09). A relay keeps its cue outside the quotes, so it is still caught.
+        bare = re.sub(r'"[^"\n]*"|“[^”\n]*”', '""', s)
         for t in others:
             alt = _alt(names_of(t))
-            if any(re.search(c.replace("{T}", alt), s, re.I) for c in RELAY_CUES):
+            if any(re.search(c.replace("{T}", alt), bare, re.I) for c in RELAY_CUES):
                 return t.get("name") or t.get("track"), s.strip()
     return None
 
@@ -290,6 +300,7 @@ def _selftest() -> int:
         ("On behalf of Analytics, please decide which GA4 dimension to keep.", ts),
         ("NEEDS YOU: relaying the catalog-prices desk: pick a cap.", ts),
         ("NEEDS YOU: Catalog & Prices needs your yes on the Cozey batch; paste A or B.", ts),
+        ('NEEDS YOU: Catalog & Prices needs your yes: "keep the cap or raise it?"', ts),
     ]
     for text, own in bad:
         ck(find(text, own, T) is not None, f"flags a relayed decision: {text[:50]}")
@@ -304,6 +315,8 @@ def _selftest() -> int:
         ("HANDOFF → Catalog & Prices\nTicket: LC-2771\nPaste there: \"Pick up LC-2771: Catalog & Prices needs your decision on the cap.\"", ts),
         ("Waiting on SEO's decision on the keyword plan.", ts),
         ("handoff → Catalog & Prices needs your decision on the cap.", ts),
+        ('Done. My test line "Catalog & Prices needs your yes on the test cap" got the note.', ts),
+        ("Done. My test line “Catalog & Prices needs your yes” got the note.", ts),
         ("Catalog & Prices asks the board for prices every hour.", ts),  # not an ask: no decision word
         ("Catalog & Prices refreshed 12 prices this morning. Nothing needs you.", ts),
         ("NEEDS YOU: Tools & Services needs your yes on the mod cap.", ts),  # its own decision
@@ -328,8 +341,19 @@ def _selftest() -> int:
         os.replace(tp, os.path.join(d, ".claude", "projects", "x", "abcdef123.jsonl"))
         os.environ["HOME"], os.environ["CLAUDE_CODE_SESSION_ID"] = d, "abcdef123"
         ck(own_track({}, T) == ts, "own track found from the session id when no path is given")
-        os.environ["CLAUDE_CODE_SESSION_ID"] = "x"
-        ck(own_track({}, T) is None, "a malformed session id is not globbed")
+        other = os.path.join(d, ".claude", "projects", "x", "other.jsonl")
+        with open(other, "w") as fh:
+            fh.write("no project here\n")
+        os.utime(os.path.join(d, ".claude", "projects", "x", "abcdef123.jsonl"), (1, 1))
+        ck(own_track({}, T) == ts, "a valid session id wins over a newer transcript")
+        os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+        ck(own_track({}, T) is None, "no session id: the newest transcript is read, here one with no project")
+        os.utime(other, (1, 1))
+        os.utime(os.path.join(d, ".claude", "projects", "x", "abcdef123.jsonl"), None)
+        ck(own_track({}, T) == ts, "no session id: the newest transcript is read (the hook env lacks the id)")
+        for bad in ("x", "nomatch12345"):
+            os.environ["CLAUDE_CODE_SESSION_ID"] = bad
+            ck(own_track({}, T) is None, f"a set but malformed or unmatched session id ({bad}) never falls back")
         os.environ["HOME"] = old_home or ""
         if old_sid is None:
             os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
