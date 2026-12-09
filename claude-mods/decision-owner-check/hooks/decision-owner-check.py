@@ -112,6 +112,10 @@ def own_track(payload: dict, all_tracks: list[dict]) -> dict | None:
     path = payload.get("transcript_path") if isinstance(payload.get("transcript_path"), str) else None
     if not path:
         sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+        # A cloud session's hook env carries its REMOTE id (cse_/session_..., measured live 2026-12-09, LC-2771),
+        # which names the container's one session but no transcript file: treat it like an absent id.
+        if re.fullmatch(r"(cse|session)_\w+", sid):
+            sid = ""
         if sid:
             # A session id that is set but malformed or unmatched reads as unknown: guessing a transcript could
             # name another project's track.
@@ -351,7 +355,10 @@ def _selftest() -> int:
         os.utime(other, (1, 1))
         os.utime(os.path.join(d, ".claude", "projects", "x", "abcdef123.jsonl"), None)
         ck(own_track({}, T) == ts, "no session id: the newest transcript is read (the hook env lacks the id)")
-        for bad in ("x", "nomatch12345"):
+        for remote in ("cse_01LpqYrA4CJCZ8io3fyRuREF", "session_01LpqYrA4CJCZ8io3fyRuREF"):
+            os.environ["CLAUDE_CODE_SESSION_ID"] = remote
+            ck(own_track({}, T) == ts, f"a remote session id ({remote[:4]}) reads the newest transcript")
+        for bad in ("x", "nomatch12345", "cse_", "xcse_01abc"):
             os.environ["CLAUDE_CODE_SESSION_ID"] = bad
             ck(own_track({}, T) is None, f"a set but malformed or unmatched session id ({bad}) never falls back")
         os.environ["HOME"] = old_home or ""
