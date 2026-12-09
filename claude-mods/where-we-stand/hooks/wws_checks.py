@@ -196,7 +196,7 @@ def check_decision_moot(evidence: dict) -> dict:
     ev = evidence if isinstance(evidence, dict) else {}
     try:
         return wws_moot.check(ev.get("jira") or {}, ev.get("moot_production"), ev.get("production"))
-    except Exception as exc:  # noqa: BLE001 -- same containment as run_all: a crash is NOT CHECKED, never a pass
+    except Exception as exc:  # noqa: BLE001 -- same containment as run_all: a crash is NOT CHECKED, never a pass verdict
         return receipt(wws_moot.SOURCE, NOT_CHECKED, f"check crashed: {type(exc).__name__}")
 
 

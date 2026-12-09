@@ -249,7 +249,7 @@ def _log_ops_calls(calls: list[tuple[str, str]]) -> None:
         with open(os.path.join(d, "ops-calls.log"), "a") as f:
             for fn, mode in calls:
                 f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} ops.{fn} {mode}\n")
-    except Exception:  # noqa: BLE001  # a log never changes a verdict
+    except Exception:  # ratchet-ok: LC-2158 a log never changes a verdict
         pass
 
 

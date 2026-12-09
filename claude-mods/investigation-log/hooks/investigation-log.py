@@ -201,7 +201,7 @@ def write_receipt(info: dict) -> None:
         if len(lines) > RECEIPT_TRIM_AT:
             with open(path, "w", encoding="utf-8") as fh:
                 fh.writelines(lines[-RECEIPT_KEEP:])
-    except Exception:  # noqa: BLE001
+    except Exception:  # ratchet-ok: LC-2158 best-effort trim of the receipt log; a failed trim loses nothing
         pass
 
 

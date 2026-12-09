@@ -92,7 +92,7 @@ def parse_ts(s: object) -> int | None:
             from zoneinfo import ZoneInfo
             d = d.replace(tzinfo=ZoneInfo(zone))  # type: ignore[arg-type]
         return int(d.timestamp() * 1000)
-    except Exception:  # noqa: BLE001 - unknown zone, bad date: not a usable fire time
+    except (ValueError, KeyError, TypeError, OverflowError, OSError):
         return None
 
 
