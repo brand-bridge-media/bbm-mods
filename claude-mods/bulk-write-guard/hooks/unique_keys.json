@@ -1,0 +1,5 @@
+{
+  "_comment": "LC-2024 / LC-2519. table -> list of key column sets, each of which identifies exactly ONE row (a PRIMARY KEY or UNIQUE constraint). A WHERE that pins EVERY column of one set with `= literal` bounds a write to one row; a single-column set also accepts IN (<= 5 literals). The generic id/uuid/webflow_id keys need no entry. A table not listed here keeps the default rule. Add a table only from a PRIMARY KEY / UNIQUE constraint read in supabase/migrations or the live schema, never from a guess: slug, run_id, brand_id alone are NOT keys.",
+  "contract_templates": [["key"]],
+  "refresh_run_sections": [["run_id", "section_key"]]
+}

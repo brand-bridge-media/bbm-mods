@@ -22,6 +22,11 @@ session runs its own count, and if the answer is <= 5 it rewrites the write agai
 those ids. That costs one extra query and leaves the exact rows in the transcript,
 which is also the audit record a direct write was missing.
 
+REAL KEYS PER TABLE (LC-2024, LC-2519). hooks/unique_keys.json lists tables whose row key is not
+`id`: contract_templates(key) and refresh_run_sections(run_id, section_key). A WHERE that pins EVERY
+column of a listed key with `= literal` is one row; a part of a composite key (run_id alone) is not.
+An unlisted table, or an unreadable file, keeps the strict default.
+
 WHY KEY_COLUMNS IS SO NARROW. `slug`, `run_id`, `brand_id` look like keys and are not:
 refresh_runs has many rows per slug, refresh_run_sections many per run_id. Only
 columns that are a primary or unique key across the tables sessions write to are
@@ -55,6 +60,26 @@ import sql_lexer  # noqa: E402
 MAX_ROWS = 5
 KEY_COLUMNS = {"id", "uuid", "webflow_id", "webflow_item_id"}
 
+
+def _load_unique_keys(path: str | None = None) -> dict[str, list[tuple[str, ...]]]:
+    """table -> key column sets from unique_keys.json (LC-2024, LC-2519). A missing or unreadable
+    file means NO extra keys: the guard falls back to today's strict behaviour, never a looser one."""
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "unique_keys.json")
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+        out: dict[str, list[tuple[str, ...]]] = {}
+        for table, sets in raw.items():
+            if table.startswith("_"):
+                continue
+            out[table.lower()] = [tuple(c.lower() for c in cols) for cols in sets if cols]
+        return out
+    except Exception:  # ratchet-ok: LC-2158 an unreadable key file narrows the guard to the default rule
+        return {}
+
+
+UNIQUE_KEYS = _load_unique_keys()
+
 _LIT = r"(?:'\?'|-?\d+(?:\.\d+)?|\$\d+)(?:::\w+(?:\[\])?)?"
 _COL = r"(?:(\w+)\.)?(\w+)"
 EQ = re.compile(rf"^\(?\s*{_COL}\s*=\s*{_LIT}\s*\)?$")
@@ -69,32 +94,47 @@ DML = re.compile(r"\b(update|delete|insert|merge|truncate|copy)\b")
 _CLAUSE_END = re.compile(r"\b(returning|order by|limit)\b")
 
 
-def _key_bound(cond: str, own: set[str]) -> int | None:
+def _eq_column(cond: str, own: set[str]) -> str | None:
+    """The target's column a conjunct pins with `= literal`, else None."""
+    for rx in (EQ, EQ_REV):
+        m = rx.match(cond.strip())
+        if m and (m.group(1) is None or m.group(1) in own):
+            return m.group(2)
+    return None
+
+
+def _key_bound(cond: str, own: set[str], keys: frozenset[str] = frozenset()) -> int | None:
     """Rows a single conjunct provably bounds the write to, else None.
 
     `own` is the write target's name and alias: `b.id = 'x'` on a joined table `b`
     bounds `b`, not the rows being written, so a qualifier must name the target.
+    `keys` are the target table's own single-column keys (unique_keys.json).
     """
     cond = cond.strip()
-    for rx in (EQ, EQ_REV):
-        m = rx.match(cond)
-        if m and m.group(2) in KEY_COLUMNS and (m.group(1) is None or m.group(1) in own):
-            return 1
+    accepted = KEY_COLUMNS | keys
+    if _eq_column(cond, own) in accepted:
+        return 1
     for rx in (IN, ANY):
         m = rx.match(cond)
-        if m and m.group(2) in KEY_COLUMNS and (m.group(1) is None or m.group(1) in own):
+        if m and m.group(2) in accepted and (m.group(1) is None or m.group(1) in own):
             items = [x for x in sql_lexer.split_top(m.group(3), ",") if x]
             if items and all(LIT_ONLY.match(x) for x in items):
                 return len(items)
     return None
 
 
-def _and_bound(expr: str, own: set[str]) -> int | None:
-    bounds = [b for b in (_key_bound(p, own) for p in sql_lexer.split_top(expr, " and ")) if b]
+def _and_bound(expr: str, own: set[str], key_sets: list[tuple[str, ...]] = ()) -> int | None:
+    parts = sql_lexer.split_top(expr, " and ")
+    singles = frozenset(k[0] for k in key_sets if len(k) == 1)
+    bounds = [b for b in (_key_bound(p, own, singles) for p in parts) if b]
+    # A composite key bounds the write to ONE row only when EVERY column of it is pinned.
+    pinned = {c for c in (_eq_column(p, own) for p in parts) if c}
+    if any(len(k) > 1 and set(k) <= pinned for k in key_sets):
+        bounds.append(1)
     return min(bounds) if bounds else None
 
 
-def _where_bound(stmt_tail: str, own: set[str]) -> int | None:
+def _where_bound(stmt_tail: str, own: set[str], key_sets: list[tuple[str, ...]] = ()) -> int | None:
     # Only the statement's OWN where counts: one inside a SET subquery or a
     # FROM (subquery) bounds that subquery, not the rows being written.
     at = sql_lexer.find_top(stmt_tail, "where")
@@ -103,7 +143,7 @@ def _where_bound(stmt_tail: str, own: set[str]) -> int | None:
     where = _CLAUSE_END.split(stmt_tail[at + len("where"):])[0].strip()
     # A top-level OR is bounded only if EVERY branch is, and then by their sum:
     # `id = 'a' or id = 'b'` is 2 rows; `id = 'a' or b = 1` is unbounded.
-    branches = [_and_bound(b, own) for b in sql_lexer.split_top(where, " or ")]
+    branches = [_and_bound(b, own, key_sets) for b in sql_lexer.split_top(where, " or ")]
     return sum(branches) if all(branches) else None
 
 
@@ -181,7 +221,8 @@ def findings(sql: str) -> list[str]:
             if verb in ("truncate", "merge", "copy"):
                 out.append(f"{verb.upper()} {tgt} (never bounded)")
                 continue
-            n = _insert_rows(clause) if verb == "insert" else _where_bound(clause, _own_names(clause))
+            key_sets = UNIQUE_KEYS.get(tgt.rsplit(".", 1)[-1], [])
+            n = _insert_rows(clause) if verb == "insert" else _where_bound(clause, _own_names(clause), key_sets)
             if n is None:
                 why = ("row count not readable (INSERT ... SELECT needs LIMIT <= 5)"
                        if verb == "insert" else
@@ -259,7 +300,8 @@ REASON_TAIL = (
     "whose counts land on the PR, CI apply with the data_change_runs ledger, and a "
     "rollback.sql.\nIf you believe it is 5 rows or fewer: run SELECT id ... with the same "
     "predicate, then rewrite the write as `WHERE id IN ('<id1>', ...)` with those ids. "
-    f"Accepted keys: {', '.join(sorted(KEY_COLUMNS))}. The guard cannot count rows (a hook "
+    f"Accepted keys: {', '.join(sorted(KEY_COLUMNS))}, plus a table's full declared key in "
+    "hooks/unique_keys.json (every column of it pinned with = literal). The guard cannot count rows (a hook "
     "has no database access, LC-1017); it accepts only a write whose text bounds it.")
 
 
@@ -347,6 +389,16 @@ def _selftest() -> int:
         "insert into t as x (a) values (1)", "update t set a=1 where t.id = 'x'",
         "update public.t set a=1 where t.id = 'x'", "update t set a=1 where t.id in ('a','b')", "copy t to stdout", "copy (select 1) to stdout",
     )
+    # LC-2024 / LC-2519: a table's declared real key (unique_keys.json) bounds a write to one row
+    allowed += (
+        "update contract_templates set active = false where key = 'nda'",
+        "update public.contract_templates set notes = 'x' where contract_templates.key = 'nda'",
+        "update contract_templates set active = true where key in ('a','b')",
+        "update refresh_run_sections set status = 'done' where run_id = 'r'::uuid and section_key = 's0_5a'",
+        "update public.refresh_run_sections s set status = 'x' where s.section_key = 's1' and s.run_id = $1",
+        "update refresh_run_sections set status = 'x' where 's1' = section_key and run_id = 'r'",
+        "update refresh_run_sections set status = 'x' where run_id = 'r' and section_key = 's1' and status is null",
+    )
     for q in allowed:
         ck(d(q) is None, f"allowed: {q[:60]}")
 
@@ -382,6 +434,25 @@ def _selftest() -> int:
         "update t set a = 1 where id = any($1)",
         "update products set x = 1 from brands b where b.id in ('a')",
         'copy "My Table" from stdin', "insert into t(a) select a from s limit 5 + 1000",
+    )
+    denied += (
+        "update refresh_run_sections set status = 'x' where run_id = 'r'",
+        "update refresh_run_sections set status = 'x' where section_key = 's1'",
+        "update refresh_run_sections set status = 'x' where run_id = 'r' or section_key = 's1'",
+        "update refresh_run_sections set status = 'x' where run_id = 'r' and section_key in ('a','b')",
+        "update refresh_run_sections set status = 'x' where run_id = 'r' and section_key like 's%'",
+        "update refresh_run_sections set status = 'x' where run_id = 'r' and section_key = 's1' or run_id = 'q'",
+        "update contract_templates set active = false",
+        "update contract_templates set active = false where active = true",
+        "update contract_templates set active = false where title = 'x'",
+        "update contract_templates set active = false where key in ('a','b','c','d','e','f')",
+        "update contract_templates set active = false where key like 'n%'",
+        "update contract_templates set active = false where key = 'a' or active = true",
+        "update contract_templates ct set a = 1 from refresh_run_sections s where s.key = 'x'",
+        "update refresh_runs set status = 'x' where run_id = 'r' and section_key = 's1'",
+        "update products set a = 1 where key = 'nda'",
+        "update products set a = 1 where run_id = 'r' and section_key = 's1'",
+        "delete from refresh_run_sections where run_id = 'r'",
     )
     for q in denied:
         ck(d(q) == "deny", f"denied: {q[:60]}")
@@ -426,6 +497,18 @@ def _selftest() -> int:
     r = evaluate(SQL, {"query": "select ops.undo(5, 'why', 'ref', false)"})
     ck(r is not None and "ops.undo (APPLY)" in r[1] and "[mod:bulk-write-guard]" in r[1], "the note names the op, the mode and the mod")
 
+    # the key file: unreadable or absent narrows the guard, never widens it
+    ck(_load_unique_keys("/nonexistent/unique_keys.json") == {}, "missing key file -> no extra keys")
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as _f:
+        _f.write("{not json")
+    ck(_load_unique_keys(_f.name) == {}, "unparseable key file -> no extra keys")
+    os.unlink(_f.name)
+    ck(UNIQUE_KEYS.get("contract_templates") == [("key",)] and UNIQUE_KEYS.get("refresh_run_sections") == [("run_id", "section_key")],
+       "key file seeds contract_templates and refresh_run_sections")
+    ck(not any(t.startswith("_") for t in UNIQUE_KEYS), "the _comment entry is not a table")
+    r = evaluate(SQL, {"query": "update refresh_run_sections set status = 'x' where run_id = 'r'"})
+    ck(r is not None and r[0] == "deny" and "[mod:bulk-write-guard]" in r[1], "run_id alone on refresh_run_sections is refused with the callout")
     r = evaluate(SQL, {"query": "update t set a = 1 where id in ('1','2','3','4','5','6')"})
     ck("6 rows > 5" in r[1], "reason names the row count")
     ck("data-changes/" in r[1] and "WHERE id IN" in r[1], "reason gives both ways forward")
