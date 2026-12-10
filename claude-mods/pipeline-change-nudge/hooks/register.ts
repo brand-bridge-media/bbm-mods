@@ -4,8 +4,9 @@ import type { Register } from 'claude-code'
 // Why (LCH-676, operator decision 2026-11-11): three pipeline redesigns each changed one part without a view of the
 // whole, and on 2026-11-11 three pipeline changes merged in one day, one of which stalled merging. Pipeline changes are
 // now deliberate: written against the owner doc, with a statement of impact, one at a time. This mod is the reminder at
-// the moment of the edit. The judgment (statement complete, one in flight) is scripts/ci/pipeline_change.py in `quick`,
-// where it runs the same for every session; a mod only loads where it is installed, so it cannot be the lock.
+// the moment of the edit. A report-only CI check (pipeline_change.py in `quick`) used to judge the statement and the
+// one-in-flight rule; it was removed on 2026-12-10 (LC-2461, operator decision) because nearly all its would-blocks were
+// false positives. The speed review (building permit) now reads the statement; this mod stays a reminder, not a lock.
 //
 // Advisory by construction: it only adds context, once per session, and fails open.
 // Pipeline paths mirror infra/pipeline-register.json change_procedure.paths (a mod cannot read the repo at rest).
@@ -28,7 +29,7 @@ export const NOTE =
   '[mod:pipeline-change-nudge] This edits the delivery pipeline (LCH-676). Before you push: (1) read .github/PIPELINE.md ' +
   '(the seven steps, required checks, runner budget, rules); (2) give the PR body a `## Pipeline change` section: Step, Adds, ' +
   'Removes (in this same PR), Runner-minutes per push (before and after), Back-out; (3) check no other open, ready PR changes ' +
-  'a pipeline path: one pipeline change in flight at a time. quick\'s pipeline_change step checks (2) and (3). A new or ' +
+  'a pipeline path: one pipeline change in flight at a time. No CI step checks (2) or (3); the speed review reads them. A new or ' +
   'retired workflow also needs its line in infra/pipeline-register.json.'
 
 export const register: Register = on => {
