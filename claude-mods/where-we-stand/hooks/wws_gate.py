@@ -41,6 +41,9 @@ FENCE = re.compile(r"```.*?```", re.DOTALL)
 HEALTH_REPO = "bbm-health-issues"
 HEALTH = re.compile(r"(?:\bhttps?://github\.com/brand-bridge-media/bbm-health-issues/issues/|\b(?:brand-bridge-media/)?bbm-health-issues#)(\d{1,6})\b", re.IGNORECASE)
 ISSUE_READ = re.compile(r"(?:^|__)issue_read$")
+# LC-2067: a pull_request_read of PR N in THIS turn is a read of the source for "#N is merged", whatever repo it is in (a
+# non-BBM repo such as ai-city-hall has no card the lookup could build). Only a read that came back with content counts.
+PR_READ = re.compile(r"(?:^|__)pull_request_read$")
 MAX_SHOWN = 5
 
 
@@ -82,9 +85,21 @@ def health_read(subject: str, rows: list) -> bool:
                and str(inp.get("issue_number", inp.get("issueNumber", ""))) == n for name, inp, _ in tr.tool_uses(rows))
 
 
+def pr_read_this_turn(subject: str, rows: list) -> bool:
+    """True when the current turn (after the last user prompt) read PR `#N` with pull_request_read and got a result back."""
+    n = subject[1:]
+    if not n.isdigit():
+        return False
+    last = max((i for i, r in enumerate(rows) if tr._is_prompt(r)), default=-1)
+    return any(PR_READ.search(name) and str(inp.get("pullNumber", inp.get("pull_number", ""))) == n and text.strip()
+               for name, inp, text in tr.tool_calls_with_results(rows[last + 1:]))
+
+
 def covered(subject: str, cards: list, rows: list | None = None) -> bool:
     if subject.startswith(HEALTH_REPO + "#"):
         return health_read(subject, rows or [])
+    if subject.startswith("#") and pr_read_this_turn(subject, rows or []):
+        return True
     for c in cards or []:
         if subject.startswith("#"):
             if subject[1:].isdigit() and int(subject[1:]) in [int(n) for n in c.get("prs") or [] if str(n).isdigit()]:
@@ -198,6 +213,20 @@ def _selftest() -> int:
     ck(evaluate({"transcript_rows": read(HEALTH_REPO, 12) + hrow("bbm-health-issues#12 is open."), "cards": []}) is None, "LCH-794: a session that read the GitHub issue may state its status")
     ck(evaluate({"transcript_rows": read(HEALTH_REPO, 13) + hrow("bbm-health-issues#12 is open."), "cards": []}) is not None, "LCH-794: reading a different issue number does not cover it")
     ck(evaluate({"transcript_rows": read("bbm-infrastructure", 12) + hrow("bbm-health-issues#12 is open."), "cards": []}) is not None, "LCH-794: reading issue 12 of another repo does not cover it")
+    # LC-2067: a live pull_request_read of the PR in the same turn is a read of the source (non-BBM repos have no card).
+    def turn(t: str, n: int | None, result: str = '{"merged": true}', before: bool = False) -> list:
+        call = [{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "p1", "name": "mcp__github__pull_request_read", "input": {"method": "get", "owner": "mykhaylenkostan", "repo": "ai-city-hall", "pullNumber": n}}]}},
+                {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "p1", "content": result}]}}]
+        q = [{"type": "user", "message": {"role": "user", "content": "q"}}]
+        a = [{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": t}]}}]
+        return (call + q + a) if before else (q + (call if n is not None else []) + a)
+    ck(evaluate({"transcript_rows": turn("PR #14 is merged.", 14), "cards": []}) is None, "LC-2067: a same-turn pull_request_read of #14 lets 'PR #14 is merged' through")
+    ck(evaluate({"transcript_rows": turn("PR #14 is merged.", None), "cards": []}) is not None, "LC-2067: the same claim with no read is still blocked")
+    ck(evaluate({"transcript_rows": turn("PR #14 is merged.", 13), "cards": []}) is not None, "LC-2067: a read of a different PR number does not cover it")
+    ck(evaluate({"transcript_rows": turn("PR #14 is merged.", 14, before=True), "cards": []}) is not None, "LC-2067: a read before the last user prompt is an earlier turn and does not cover it")
+    ck(evaluate({"transcript_rows": turn("PR #14 is merged.", 14, result=" "), "cards": []}) is not None, "LC-2067: a read that returned nothing does not cover it")
+    ck(evaluate({"transcript_rows": turn("PR #14 is merged and LC-5 is Done.", 14), "cards": []}) is not None, "LC-2067: a PR read does not cover a Jira key in the same reply")
+    ck(not covered("#abc", [], turn("x", "abc")) and covered("#14", [], turn("x", 14)), "LC-2067: only a numeric PR subject is matched against a read")
     for f in fails:
         print("FAIL:", f)
     print(f"wws_gate selftest: {total[0] - len(fails)}/{total[0]} checks passed")
