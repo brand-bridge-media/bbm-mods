@@ -19,8 +19,9 @@ and this mod makes sure the session that holds that answer actually rings:
 WHY A MOD. The rule "message the other session after you ask" lived in a procedure doc
 and was followed when remembered. Only the transcript knows whether the message went.
 
-WHY IT CANNOT LOOP. Claude Code sets `stop_hook_active` on the stop after a block; this
-hook always passes then. A session that cannot reach the other one (it ended) calls
+WHY IT CANNOT LOOP. Once this hook has blocked, its own callout (TAG) is in the turn's feedback
+row and it passes. `stop_hook_active` is NOT trusted as "I already fired" (LC-1974): Claude Code
+sets it after a block from ANY Stop hook, so another mod's block made this check skip itself. A session that cannot reach the other one (it ended) calls
 mark_delivered(id, false, why) and the board's overdue clock takes over.
 
 A RING STOPS AT THE PROJECT WALL (LC-2278, measured 2026-11-19). A Claude project thread
@@ -145,8 +146,37 @@ def post_tool_note(payload: dict) -> str | None:
     return "\n".join(lines)
 
 
+def _prompt_text(row: dict) -> str:
+    return " ".join(b.get("text") or "" for b in tr._blocks(row) if b.get("type") == "text")
+
+
+FEEDBACK_PREFIXES = ("Stop hook feedback:", "[mod:")
+
+
+def _is_feedback(row: dict) -> bool:
+    """A prompt-type row that is a Stop hook's block feedback (any mod's), not something a person typed."""
+    # Anchored, not a substring (LC-1974 review): a person who quotes a callout or says "Stop hook"
+    # mid-sentence typed a real prompt, and that must end the walk rather than extend it.
+    return _prompt_text(row).lstrip().startswith(FEEDBACK_PREFIXES)
+
+
+def own_block_this_turn(rows: list[dict], mark: str) -> bool:
+    """True when THIS hook already sent the turn back (LC-1974): its callout `mark` is in a feedback row
+    after the last real prompt. Other mods' feedback rows are walked past, so their blocks neither
+    suppress nor re-arm this check; a real prompt ends the walk."""
+    for r in reversed(rows):
+        if not tr._is_prompt(r):
+            continue
+        if not _is_feedback(r):
+            return False  # a real prompt ends the walk, even one that quotes our callout
+        if mark in _prompt_text(r):
+            return True
+    return False
+
+
 def _turn_rows(rows: list[dict]) -> list[dict]:
-    last = max((i for i, r in enumerate(rows) if tr._is_prompt(r)), default=-1)
+    """Rows since the last REAL prompt: a mod's block feedback is not a new turn, or the ring it hid would be forgotten."""
+    last = max((i for i, r in enumerate(rows) if tr._is_prompt(r) and not _is_feedback(r)), default=-1)
     return rows[last + 1:]
 
 
@@ -164,9 +194,10 @@ def unsent(rows: list[dict]) -> list[dict]:
 
 
 def stop_reason(payload: dict) -> str | None:
-    if payload.get("stop_hook_active"):
+    rows = tr.rows_for(payload)
+    if own_block_this_turn(rows, TAG):
         return None
-    missing = unsent(tr.rows_for(payload))
+    missing = unsent(rows)
     if not missing:
         return None
     parts = [f"`{b['session_id']}` (request #{b['request_id'] or '?'})" for b in missing]
@@ -287,8 +318,50 @@ def _selftest() -> int:
     other = rang + [a("2", send, {"session_id": "session_OTHER", "message": "..."}), u("2", "ok")]
     ck(evaluate({"hook_event_name": "Stop", "stop_hook_active": False, "transcript_rows": other}),
        "a message to the wrong session still blocks")
-    ck(evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_rows": rang}) is None,
-       "stop_hook_active always passes (cannot loop)")
+    # LC-1974: only the hook's OWN callout in the turn suppresses it, never stop_hook_active.
+    other = {"type": "user", "message": {"content": "Stop hook feedback: [mod:where-we-stand] states a status with no card"}}
+    own = {"type": "user", "message": {"content": f"Stop hook feedback: {TAG} This turn rang the request board"}}
+    r = evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_rows": rang + [other]})
+    ck(r and r[0] == "block" and "session_DESK" in r[1],
+       "the bug: stop_hook_active=true after ANOTHER mod's block still checks (ring seen through the feedback row)")
+    ck(evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_rows": rang + [own]}) is None,
+       "the valid case: our own block already in the turn -> no loop")
+    ck(evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_rows": rang + [own, other]}) is None,
+       "another mod's block after ours does not re-arm us")
+    ck(evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_rows": rang + [own] + [
+        {"type": "user", "message": {"content": "next question"}}]}) is None,
+       "a fresh real prompt after our old block: that turn rang nothing, so no block")
+    ck(evaluate({"hook_event_name": "Stop", "stop_hook_active": False, "transcript_rows": [own] + rang}) is not None,
+       "our old block in an earlier turn does not suppress a new ring")
+    # Realistic shape: the model answers between feedback rows. Walk past assistant rows and other mods' rows.
+    asst = {"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}}
+    for label, tail, passes in (
+        ("assistant rows between feedback rows are walked past (own then other)", [own, asst, other, asst], True),
+        ("assistant rows between feedback rows are walked past (other then own)", [other, asst, own, asst], True),
+        ("another mod's block alone (with the model's reply after it) still checks", [other, asst], False),
+    ):
+        r = evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_rows": rang + tail})
+        ck((r is None) == passes, label)
+    bare = {"type": "user", "message": {"content": "Stop hook feedback: nothing from a mod, no callout"}}
+    modonly = {"type": "user", "message": {"content": "[mod:other] callout without the harness words"}}
+    ck(evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_rows": rang + [own, bare]}) is None,
+       "feedback recognised by the harness words alone")
+    ck(evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_rows": rang + [own, modonly]}) is None,
+       "feedback recognised by a mod callout alone")
+    ck(own_block_this_turn([own, bare], TAG) and own_block_this_turn([own, modonly], TAG),
+       "own marker found behind a feedback row recognised by either signal")
+    _ut = lambda t: {"type": "user", "message": {"content": t}}
+    # LC-1974 review: feedback is recognised only by an anchored prefix, so a person who mentions a hook
+    # or quotes a callout typed a real prompt; it ends the walk and never counts as this hook's own block.
+    ck(not own_block_this_turn([own, _ut("Why did Stop hook feedback appear?")], TAG),
+       "a real prompt that mentions 'Stop hook' mid-sentence ends the walk")
+    ck(not own_block_this_turn([_ut(f"what does {TAG} mean?")], TAG),
+       "a real prompt quoting this hook's callout is not its block")
+    ck(not own_block_this_turn([own, _ut("see the [mod:x] note above")], TAG),
+       "a real prompt with a mid-sentence callout ends the walk")
+    ck(_is_feedback(bare) and _is_feedback(modonly) and not _is_feedback(prompt), "feedback signals are each sufficient; a real prompt is not feedback")
+    ck(evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_rows": rang[1:] + [other]}) is not None,
+       "no real prompt anywhere and no own marker: still checks")
     old = rang + [prompt]
     ck(evaluate({"hook_event_name": "Stop", "stop_hook_active": False, "transcript_rows": old}) is None,
        "a ring from an earlier turn is not this turn's")

@@ -176,10 +176,41 @@ def find(text: str, own: dict | None, all_tracks: list[dict], card: bool = False
     return None
 
 
+def _prompt_text(row: dict) -> str:
+    return " ".join(b.get("text") or "" for b in tr._blocks(row) if b.get("type") == "text")
+
+
+FEEDBACK_PREFIXES = ("Stop hook feedback:", "[mod:")
+
+
+def _is_feedback(row: dict) -> bool:
+    """A prompt-type row that is a Stop hook's block feedback (any mod's), not something a person typed."""
+    # Anchored, not a substring (LC-1974 review): a person who quotes a callout or says "Stop hook"
+    # mid-sentence typed a real prompt, and that must end the walk rather than extend it.
+    return _prompt_text(row).lstrip().startswith(FEEDBACK_PREFIXES)
+
+
+def own_block_this_turn(rows: list[dict], mark: str) -> bool:
+    """True when THIS hook already sent the turn back (LC-1974): its callout `mark` is in a feedback row
+    after the last real prompt. Other mods' feedback rows are walked past, so their blocks neither
+    suppress nor re-arm this check; a real prompt ends the walk."""
+    for r in reversed(rows):
+        if not tr._is_prompt(r):
+            continue
+        if not _is_feedback(r):
+            return False  # a real prompt ends the walk, even one that quotes our callout
+        if mark in _prompt_text(r):
+            return True
+    return False
+
+
 def reply_text(payload: dict) -> str:
     """The text the operator would read: a reply tool's fields, or a Stop's final reply."""
     if "tool_name" not in payload:  # Stop
-        return "" if payload.get("stop_hook_active") else tr.final_reply_text(tr.rows_for(payload))
+        # LC-1974: stop_hook_active is set after ANY mod's block, so it is not "I already fired"; only this
+        # mod's own callout in the turn's feedback row is.
+        rows = tr.rows_for(payload)
+        return "" if own_block_this_turn(rows, TAG) else tr.final_reply_text(rows)
     name = payload["tool_name"]
     if name in REPLY_TOOLS:
         inp = payload.get("tool_input") or {}
@@ -406,8 +437,47 @@ def _selftest() -> int:
                 {"type": "text", "text": "NEEDS YOU: SEO's decision on titles: pick A or B."}]}}) + "\n")
         sv = evaluate({"hook_event_name": "Stop", "stop_hook_active": False, "transcript_path": tp})
         ck(bool(sv) and "systemMessage" in sv and "decision" not in sv, "Stop in shadow: a message, never a block")
-        ck(evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_path": tp}) is None,
-           "stop_hook_active always passes")
+        # LC-1974: only this mod's OWN callout in the turn passes the Stop, never stop_hook_active.
+        ck(bool(evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_path": tp})),
+           "the bug: stop_hook_active=true with no own marker still checks")
+
+        def with_fb(*fb):
+            fp = os.path.join(d, "fb.jsonl")
+            with open(fp, "w") as fh:
+                fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": head}}) + "\n")
+                for t in (*fb, None):
+                    fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                        {"type": "text", "text": "NEEDS YOU: SEO's decision on titles: pick A or B."}]}}) + "\n")
+                    if t:
+                        fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": t}}) + "\n")
+            return {"hook_event_name": "Stop", "stop_hook_active": True, "transcript_path": fp}
+        ours = f"Stop hook feedback: {TAG} this asks the operator for what reads as SEO's decision"
+        theirs = "Stop hook feedback: [mod:where-we-stand] This reply states a status with no card"
+        ck(bool(evaluate(with_fb(theirs))), "another mod's block does not make this check skip itself")
+        ck(evaluate(with_fb(ours)) is None, "the valid case: our own block is already in the turn -> no loop")
+        ck(evaluate(with_fb(ours, theirs)) is None and evaluate(with_fb(theirs, ours)) is None,
+           "another mod's block before or after ours changes nothing")
+
+        # own_block_this_turn / feedback recognition, directly (LC-1974)
+        def _u(t):
+            return {"type": "user", "message": {"content": t}}
+        _own, _bare, _modonly = _u(f"Stop hook feedback: {TAG} x"), _u("Stop hook feedback: no callout"), _u("[mod:other] no harness words")
+        ck(own_block_this_turn([_own, _bare], TAG) and own_block_this_turn([_own, _modonly], TAG),
+           "own marker found behind feedback recognised by the harness words alone, or by a mod callout alone")
+        ck(not own_block_this_turn([_bare, _modonly], TAG) and not own_block_this_turn([], TAG),
+           "other mods' feedback without our marker, or no rows at all: not fired")
+        ck(not own_block_this_turn([_own, _u("a real question")], TAG), "a real prompt ends the walk")
+        # LC-1974 review: feedback is recognised only by an anchored prefix, so a person who mentions a hook
+        # or quotes a callout typed a real prompt; it ends the walk and never counts as this hook's own block.
+        ck(not own_block_this_turn([_own, _u("Why did Stop hook feedback appear?")], TAG),
+           "a real prompt that mentions 'Stop hook' mid-sentence ends the walk")
+        ck(not own_block_this_turn([_u(f"what does {TAG} mean?")], TAG),
+           "a real prompt quoting this hook's callout is not its block")
+        ck(not own_block_this_turn([_own, _u("see the [mod:x] note above")], TAG),
+           "a real prompt with a mid-sentence callout ends the walk")
+        ck(_is_feedback(_bare) and _is_feedback(_modonly) and not _is_feedback(_u("a real question")),
+           "feedback signals are each sufficient; a real prompt is not feedback")
+        ck(bool(evaluate(with_fb(ours, "next question"))), "a real prompt after our old block starts a fresh turn")
         # enforce: refuse once, release an identical retry
         global _load
         real = _load

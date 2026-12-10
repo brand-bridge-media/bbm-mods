@@ -422,8 +422,8 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   // The backstop (LC-1893): a reply that states a status or says something is published / merged / deployed / live,
-  // with no card in this session for that subject, is sent back ONCE (Claude Code sets stop_hook_active on the stop
-  // after a block, and wws_gate.py always passes then, so it cannot loop). The NEEDS YOU guard (wws_needs_you.py, LC-1907) runs in
+  // with no card in this session for that subject, is sent back ONCE (wws_gate.py passes when its own callout is in the turn's
+  // feedback row; stop_hook_active is not trusted, any mod's block sets it, LC-1974, so it cannot loop). The NEEDS YOU guard (wws_needs_you.py, LC-1907) runs in
   // the same stop: a reply that opens with the banner and puts a decision_moot ticket to the operator. It lives in this plugin because the
   // cards it checks against are in this plugin's store, and a plugin's store is private to it.
   on('classic.Stop', async ($, e, next) => {

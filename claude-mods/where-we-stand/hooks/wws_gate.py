@@ -10,8 +10,9 @@ for. Mechanical, so it does not rely on the model remembering a rule:
     deployed / merged / shipped
 
 is a CLAIM. A claim is COVERED when a card produced in this session names that ticket, PR or slug.
-An uncovered claim blocks the turn's end ONCE (Claude Code sets stop_hook_active on the stop after a
-block, and this always passes then, so it cannot loop). A sentence that says it did not check
+An uncovered claim blocks the turn's end ONCE: this gate's own callout (MARK) is in the turn's feedback
+row after it has blocked, and it passes then, so it cannot loop. stop_hook_active is NOT trusted as
+"I already fired" (LC-1974): Claude Code sets it after a block from ANY Stop hook. A sentence that says it did not check
 ("not checked", "unverified") is not a claim: that is the honest alternative to reading the source.
 
 Why a gate. CLAUDE.md section 1 already says "read the ticket's newest comment before stating its status".
@@ -45,6 +46,9 @@ ISSUE_READ = re.compile(r"(?:^|__)issue_read$")
 # non-BBM repo such as ai-city-hall has no card the lookup could build). Only a read that came back with content counts.
 PR_READ = re.compile(r"(?:^|__)pull_request_read$")
 MAX_SHOWN = 5
+# This gate's own callout, in the feedback row of its block (LC-1974). The NEEDS YOU guards share the `[mod:where-we-stand]`
+# prefix, so the mark carries this gate's wording: their block must not read as ours.
+MARK = "[mod:where-we-stand] This reply states a status"
 
 
 def claims(reply: str) -> list:
@@ -109,11 +113,39 @@ def covered(subject: str, cards: list, rows: list | None = None) -> bool:
     return False
 
 
+def _prompt_text(row: dict) -> str:
+    return " ".join(b.get("text") or "" for b in tr._blocks(row) if b.get("type") == "text")
+
+
+FEEDBACK_PREFIXES = ("Stop hook feedback:", "[mod:")
+
+
+def _is_feedback(row: dict) -> bool:
+    """A prompt-type row that is a Stop hook's block feedback (any mod's), not something a person typed."""
+    # Anchored, not a substring (LC-1974 review): a person who quotes a callout or says "Stop hook"
+    # mid-sentence typed a real prompt, and that must end the walk rather than extend it.
+    return _prompt_text(row).lstrip().startswith(FEEDBACK_PREFIXES)
+
+
+def own_block_this_turn(rows: list[dict], mark: str) -> bool:
+    """True when THIS hook already sent the turn back (LC-1974): its callout `mark` is in a feedback row
+    after the last real prompt. Other mods' feedback rows are walked past, so their blocks neither
+    suppress nor re-arm this check; a real prompt ends the walk."""
+    for r in reversed(rows):
+        if not tr._is_prompt(r):
+            continue
+        if not _is_feedback(r):
+            return False  # a real prompt ends the walk, even one that quotes our callout
+        if mark in _prompt_text(r):
+            return True
+    return False
+
+
 def evaluate(payload: dict) -> str | None:
     """Block reason, or None to let the turn end."""
-    if payload.get("stop_hook_active"):
-        return None
     rows = tr.rows_for(payload)
+    if own_block_this_turn(rows, MARK):
+        return None
     reply = tr.final_reply_text(rows)
     missing = [s for s in claims(reply) if not covered(s, payload.get("cards") or [], rows)]
     if not missing:
@@ -187,7 +219,40 @@ def _selftest() -> int:
     only = evaluate({"transcript_rows": prow, "cards": []})
     ck(only is not None and "{\"prs\": [2065, 2066]}" in only and "tickets" not in only.split("with ")[1].split(" (add")[0] and "[]" not in only, "LCH-554: a PR-only claim names a request the lookup accepts, with no empty arrays")
     ck(evaluate({"transcript_rows": prow, "cards": [{"tickets": [], "terms": [], "prs": [2065, 2066]}]}) is None, "LCH-554: the card that lookup produces covers the PRs, so the reply passes")
-    ck(evaluate({**pay, "stop_hook_active": True}) is None, "the stop after a block always passes")
+    # LC-1974: only this gate's OWN callout in the turn lets the re-sent reply through, never stop_hook_active.
+    def resent(*fb: str) -> dict:
+        r = list(rows)
+        for t in fb:
+            r += [{"type": "user", "message": {"role": "user", "content": t}}, rows[1]]
+        return {"transcript_rows": r, "cards": [], "stop_hook_active": True}
+    other = "Stop hook feedback: [mod:where-we-stand] NEEDS YOU guard: the ticket is moot"
+    own = f"Stop hook feedback: {why}"
+    ck(why.startswith(MARK), "the block text opens with the gate's own mark")
+    ck(evaluate(resent(other)) is not None, "the bug: stop_hook_active=true after ANOTHER mod's block (even the NEEDS YOU guard) still checks")
+    ck(evaluate(resent(own)) is None, "the valid case: this gate's own block is already in the turn -> the re-send passes (no loop)")
+    ck(evaluate(resent(own, other)) is None and evaluate(resent(other, own)) is None, "another mod's block before or after ours changes nothing")
+    ck(evaluate(resent(own, "next question")) is not None, "a real prompt after our old block starts a fresh turn that is checked")
+
+    # own_block_this_turn / feedback recognition, directly (LC-1974)
+    def _u(t):
+        return {"type": "user", "message": {"content": t}}
+    _own, _bare, _modonly = _u(f"Stop hook feedback: {MARK} x"), _u("Stop hook feedback: no callout"), _u("[mod:other] no harness words")
+    ck(own_block_this_turn([_own, _bare], MARK) and own_block_this_turn([_own, _modonly], MARK),
+       "own marker found behind feedback recognised by the harness words alone, or by a mod callout alone")
+    ck(not own_block_this_turn([_bare, _modonly], MARK) and not own_block_this_turn([], MARK),
+       "other mods' feedback without our marker, or no rows at all: not fired")
+    ck(not own_block_this_turn([_own, _u("a real question")], MARK), "a real prompt ends the walk")
+    # LC-1974 review: feedback is recognised only by an anchored prefix, so a person who mentions a hook
+    # or quotes a callout typed a real prompt; it ends the walk and never counts as this hook's own block.
+    ck(not own_block_this_turn([_own, _u("Why did Stop hook feedback appear?")], MARK),
+       "a real prompt that mentions 'Stop hook' mid-sentence ends the walk")
+    ck(not own_block_this_turn([_u(f"what does {MARK} mean?")], MARK),
+       "a real prompt quoting this hook's callout is not its block")
+    ck(not own_block_this_turn([_own, _u("see the [mod:x] note above")], MARK),
+       "a real prompt with a mid-sentence callout ends the walk")
+    ck(_is_feedback(_bare) and _is_feedback(_modonly) and not _is_feedback(_u("a real question")),
+       "feedback signals are each sufficient; a real prompt is not feedback")
+    ck(evaluate({**resent(own), "stop_hook_active": False}) is None, "own mark present, stop_hook_active false: passes")
     ck(evaluate({**pay, "cards": [{"tickets": ["LC-1345"], "prs": [694], "terms": ["most-comfortable-couches"]}]}) is None, "a covered reply passes")
     part = evaluate({**pay, "cards": [{"tickets": ["LC-1345"], "prs": [], "terms": []}]})
     ck(part is not None and "#694, most-comfortable-couches" in part and "LC-1345" not in part.split("card for:")[1].split(".")[0], "only the uncovered subjects are named")

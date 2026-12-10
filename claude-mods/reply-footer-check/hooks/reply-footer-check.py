@@ -33,8 +33,10 @@ every reply says which. As a preference it was followed when remembered. The key
 is the reason this is a hook and not a regex in a skill: only the transcript knows
 whether the ticket exists.
 
-WHY IT CANNOT LOOP. Claude Code sets `stop_hook_active` on the stop that follows a
-block; this hook always passes then. Worst case is one extra model pass per turn.
+WHY IT CANNOT LOOP. The hook's own callout `[mod:reply-footer-check]` is in the turn's
+feedback row once it has blocked, and it passes then. `stop_hook_active` is NOT trusted as
+"I already fired" (LC-1974): Claude Code sets it after a block from ANY Stop hook, so another
+mod's block made this check skip itself unfired. Worst case is one extra model pass per turn.
 
 Self-test: python3 reply-footer-check.py --selftest
 """
@@ -49,6 +51,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import transcript_reader as tr  # noqa: E402
 
+MARK = "[mod:reply-footer-check]"
 KEY = r"[A-Z][A-Z0-9]+-\d+"
 # LC-2172: the old one-line footer is accepted through this date (14 days from the
 # preference change on 2026-11-16), then refused outside Stature. Delete LEGACY_FOOTER
@@ -182,11 +185,31 @@ def silent_turn(rows: list[dict]) -> bool:
     return any(n.endswith(SILENT_TOOL) for n in names) and not any(n.endswith(THREAD_REPLY_TOOL) for n in names)
 
 
+FEEDBACK_PREFIXES = ("Stop hook feedback:", "[mod:")
+
+
+def own_block_this_turn(rows: list[dict], mark: str) -> bool:
+    """True when THIS hook already sent the turn back (LC-1974): its callout `mark` is in a prompt row
+    (the block's feedback) after the last real prompt. Other mods' feedback rows are walked past, so
+    their blocks neither suppress nor re-arm this check; a real prompt ends the walk."""
+    for r in reversed(rows):
+        if not tr._is_prompt(r):
+            continue
+        text = " ".join(b.get("text") or "" for b in tr._blocks(r) if b.get("type") == "text")
+        # Anchored, not a substring (LC-1974 review): a person who quotes a callout or says "Stop hook"
+        # mid-sentence typed a real prompt, and that ends the walk, even when it quotes our own callout.
+        if not text.lstrip().startswith(FEEDBACK_PREFIXES):
+            return False
+        if mark in text:
+            return True
+    return False
+
+
 def evaluate(payload: dict, today: dt.date | None = None) -> str | None:
     """Block reason, or None to let the turn end."""
-    if payload.get("stop_hook_active"):
-        return None
     rows = tr.load(payload.get("transcript_path"))
+    if own_block_this_turn(rows, MARK):
+        return None
     if silent_turn(rows):
         return None
     reply = final_reply(rows)
@@ -344,8 +367,8 @@ def _selftest() -> int:
         try:
             r = evaluate({"transcript_path": p}, today)
             ck((r is None) if want is None else (r is not None and want in r), f"evaluate({reply!r}, {[j[0][-20:] for j in jira]}, {today}) -> {want}")
-            ck(evaluate({"transcript_path": p, "stop_hook_active": True}, today) is None,
-               "stop_hook_active always passes (cannot loop)")
+            ck((evaluate({"transcript_path": p, "stop_hook_active": True}, today) is None) == (want is None),
+               "LC-1974: stop_hook_active alone is not trusted; the verdict is the same as without it")
         finally:
             os.unlink(p)
     p = transcript("ok\nNoted separately: Nothing", [])
@@ -415,6 +438,52 @@ def _selftest() -> int:
                     {"type": "assistant", "message": {"content": [{"type": "text", "text": "plain"}]}}]) == "plain",
        "a subagent's post_message is not the reply")
 
+    # LC-1974: another mod's Stop block must not make this check skip itself; only its OWN callout does.
+    def fb_rows(*fb: str) -> str:
+        rows = [{"type": "user", "message": {"content": "go"}},
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": "no footer here"}]}}]
+        for t in fb:
+            rows.append({"type": "user", "message": {"content": t}})
+            rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": "no footer here"}]}})
+        fh = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
+        fh.write("\n".join(json.dumps(r) for r in rows))
+        fh.close()
+        return fh.name
+
+    other = "Stop hook feedback: [mod:where-we-stand] This reply states a status with no card"
+    own = f"Stop hook feedback: {MARK} The reply must end with the tracker footer"
+    for label, fbs, active, blocked in (
+        ("the bug: active=true, another mod blocked first, no own marker -> still checks", (other,), True, True),
+        ("the valid case: our own block is already in the turn -> no loop", (own,), True, False),
+        ("own marker after another mod's block is still found", (own, other), True, False),
+        ("another mod's block after ours does not re-arm us", (other, own), True, False),
+        ("a real prompt after our old block starts a fresh turn", (own, "next question"), True, True),
+        ("no stop_hook_active, own marker present -> passes", (own,), False, False),
+    ):
+        p = fb_rows(*fbs)
+        try:
+            ck((evaluate({"transcript_path": p, "stop_hook_active": active}, IN) is not None) == blocked, label)
+        finally:
+            os.unlink(p)
+
+
+    # own_block_this_turn / feedback recognition, directly (LC-1974)
+    def _u(t):
+        return {"type": "user", "message": {"content": t}}
+    _own, _bare, _modonly = _u(f"Stop hook feedback: {MARK} x"), _u("Stop hook feedback: no callout"), _u("[mod:other] no harness words")
+    ck(own_block_this_turn([_own, _bare], MARK) and own_block_this_turn([_own, _modonly], MARK),
+       "own marker found behind feedback recognised by the harness words alone, or by a mod callout alone")
+    ck(not own_block_this_turn([_bare, _modonly], MARK) and not own_block_this_turn([], MARK),
+       "other mods' feedback without our marker, or no rows at all: not fired")
+    ck(not own_block_this_turn([_own, _u("a real question")], MARK), "a real prompt ends the walk")
+    # LC-1974 review: feedback is recognised only by an anchored prefix, so a person who mentions a hook
+    # or quotes a callout typed a real prompt; it ends the walk and never counts as this hook's own block.
+    ck(not own_block_this_turn([_own, _u("Why did Stop hook feedback appear?")], MARK),
+       "a real prompt that mentions 'Stop hook' mid-sentence ends the walk")
+    ck(not own_block_this_turn([_u(f"what does {MARK} mean?")], MARK),
+       "a real prompt quoting this hook's callout is not its block")
+    ck(not own_block_this_turn([_own, _u("see the [mod:x] note above")], MARK),
+       "a real prompt with a mid-sentence callout ends the walk")
     ck(evaluate({}) is None, "no transcript -> pass")
     ck("[mod:reply-footer-check]" in (evaluate({"transcript_path": transcript("x", [])}) or ""),
        "reason carries the mod callout")

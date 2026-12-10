@@ -1,6 +1,6 @@
 {
   "name": "decision-owner-check",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Separation of duties (LC-2771): notes (shadow) or refuses (enforce) a reply or decision card that asks the operator for another track's decision; the asker says at most 'Waiting on <track>: <what>'.",
   "author": {
     "name": "Brand Bridge Media"
