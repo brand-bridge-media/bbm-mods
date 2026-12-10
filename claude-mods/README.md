@@ -222,7 +222,7 @@ and each failure cost a full round, though the check takes seconds locally.
   bbm-guardrails has its own `scripts/ci/preflight.sh` (its `fast-checks` list + file-size ratchet, ~70 s); this mod runs it the same way.
   Exit `0` all pass, `1` any FAIL, `2` nothing failed but something is NOT CHECKED (never counted as a pass).
   Known differences from CI: PR-body "by design" overrides are seen only when a body file is given (the push hook passes the open
-  PR's body, below; by hand, the third argument or `PREFLIGHT_PR_BODY_FILE`); CI checks the PR
+  PR's body, below (LC-1953: with NO body in hand, a schema-drift failure that is only a missing reader/writer, which a body declaration would satisfy, is reported NOT CHECKED with the how-to instead of blocking, and CI still judges it; a body that was read and lacks the waiver, an `updated_at` failure and an extract error still FAIL); by hand, the third argument or `PREFLIGHT_PR_BODY_FILE`); CI checks the PR
   merge ref and this reads HEAD (a branch behind main can fail here and pass there). Parity measured at `abee088f`
   (LC-1836 actions tab): the same 13 columns fail locally as in CI run 39309354157.
 - **Push hook** (`tool.call` on Bash): a `git push` (also `git -C dir push`, `cd dir && git push`, inside `bash -c`) runs the script
