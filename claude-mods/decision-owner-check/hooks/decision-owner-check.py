@@ -59,7 +59,6 @@ REPLY_TOOLS = {
 # Short names people actually write, beside the address-book name (keyed by desk slug).
 ALIASES = {
     "incidents": ["Infrastructure Health", "Incidents", "LCH project", "LCH"],
-    "lcc": ["LCC", "Living Cozy Content"],
     "ci-speed": ["CI speed", "Deploy & CI speed", "change-to-live speed"],
     "quality-delivery": ["Quality and Delivery", "Q&D"],
     "catalog-prices": ["Catalog and Prices", "Catalog"],

@@ -38,12 +38,6 @@
    "channel": "chan_01XZbSrRtg6asKUaetLKRZ3e"
   },
   {
-   "track": "lcc",
-   "name": "LCC (Living Cozy Content)",
-   "epic": "LC-2170",
-   "channel": "chan_01AK7fxFPr71q5chZowavUiy"
-  },
-  {
    "track": "web-apps",
    "name": "Web Apps",
    "epic": "LC-369",
