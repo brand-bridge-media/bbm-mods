@@ -62,6 +62,12 @@
    "channel": "chan_013Dzg7aZZPsCN9CTStho7JG"
   },
   {
+   "track": "product-reviews",
+   "name": "Product Reviews",
+   "epic": "LC-2821",
+   "channel": "chan_01W1s5P99QGRvu7WQvBER5AE"
+  },
+  {
    "track": "incidents",
    "name": "LCH: Incidents",
    "epic": "LCH-749",

@@ -70,6 +70,11 @@
       "when": "keeping published dynamic-template articles earning: dead or replaced products, brands that stop paying, ranking drops that call for a refresh (label lcc-backlog until the lcc_issues table exists)"
     },
     {
+      "key": "LC-2821",
+      "name": "Product Reviews",
+      "when": "hands-on product reviews: testing, writing, voice-gating and staging reviews, and keeping the published review library current. New tickets go to GitHub Issues in brand-bridge-media/bbm-work (label track:product-reviews), not here"
+    },
+    {
       "key": "LC-1740",
       "name": "Cloudflare edge (no project)",
       "when": "Cloudflare in front of the site only (cache, firewall, speed settings); finishing work, no new programs"
