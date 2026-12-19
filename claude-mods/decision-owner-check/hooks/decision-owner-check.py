@@ -168,6 +168,9 @@ def find(text: str, own: dict | None, all_tracks: list[dict], card: bool = False
         # A quoted phrase is reported, not asked: "my test line \"X needs your yes\" got the note" (live false
         # positive 2026-12-09). A relay keeps its cue outside the quotes, so it is still caught.
         bare = re.sub(r'"[^"\n]*"|“[^”\n]*”', '""', s)
+        # "the relayed X decision" describes a relay, it does not make one (live false positive 2026-12-09, a test
+        # report); "relaying X: pick A" still keeps its cue.
+        bare = re.sub(r"\b(the|a|an|this|that|each|every)\s+(relayed|forwarded)\b", r"\1", bare, flags=re.I)
         for t in others:
             alt = _alt(names_of(t))
             if any(re.search(c.replace("{T}", alt), bare, re.I) for c in RELAY_CUES):
@@ -335,6 +338,8 @@ def _selftest() -> int:
         ("NEEDS YOU: relaying the catalog-prices desk: pick a cap.", ts),
         ("NEEDS YOU: Catalog & Prices needs your yes on the Cozey batch; paste A or B.", ts),
         ('NEEDS YOU: Catalog & Prices needs your yes: "keep the cap or raise it?"', ts),
+        ("NEEDS YOU: relayed from Catalog & Prices, pick a cap.", ts),
+        ("NEEDS YOU: forwarded Catalog & Prices ask: pick A or B.", ts),
     ]
     for text, own in bad:
         ck(find(text, own, T) is not None, f"flags a relayed decision: {text[:50]}")
@@ -356,6 +361,8 @@ def _selftest() -> int:
         ("NEEDS YOU: Tools & Services needs your yes on the mod cap.", ts),  # its own decision
         ("NEEDS YOU: approve the LC-4290 change.", ts),  # LC-429 inside LC-4290 is not Catalog
         ("Analytics shows 3 clicks. NEEDS YOU: pick a review date for the shadow mode.", ts),
+        ("NEEDS YOU: pick a review date. The test flagged the relayed Catalog & Prices decision as it should.", ts),
+        ("NEEDS YOU: pick a date. Each forwarded SEO question got the note.", ts),
     ]
     for text, own in good:
         ck(find(text, own, T) is None, f"lets through: {text[:50]}")
