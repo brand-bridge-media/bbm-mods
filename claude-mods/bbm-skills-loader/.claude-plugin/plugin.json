@@ -1,6 +1,6 @@
 {
   "name": "bbm-skills-loader",
-  "version": "1.0.0",
+  "version": "1.0.1795009335",
   "description": "Carries the bbm-skills-loader skill to claude.ai chat, Cowork and project threads: it reads the owning Brand Bridge Media / Living Cozy skill from brand-bridge-media/claude-skills main on demand. Skill only, no hooks.",
   "author": {
     "name": "Brand Bridge Media"

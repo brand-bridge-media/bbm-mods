@@ -1,6 +1,6 @@
 {
   "name": "refresh-status",
-  "version": "0.1.0",
+  "version": "0.1.1793733459",
   "description": "When the operator types \"refresh status\", reads v_refresh_status (the Overseer's per-stage table for every monitored refresh) and injects it with the order to show it verbatim. NOT CHECKED if the read fails; never invents a row.",
   "author": {
     "name": "Brand Bridge Media"

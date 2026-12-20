@@ -1,6 +1,6 @@
 {
   "name": "reply-footer-check",
-  "version": "0.2.3",
+  "version": "0.2.1797784669",
   "description": "Blocks a turn's end once when the reply does not end with a tracker footer (nothing found / nothing filed (N minor...) / bulleted list with urgency; the old one-liner until 2026-11-30, and always in Stature), or names a ticket no Jira or GitHub call touched. Bullets may name a GitHub issue by link or repo#N (LC-2141).",
   "author": {
     "name": "Brand Bridge Media"

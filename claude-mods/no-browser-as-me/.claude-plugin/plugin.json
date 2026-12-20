@@ -1,6 +1,6 @@
 {
   "name": "no-browser-as-me",
-  "version": "0.1.0",
+  "version": "0.1.1792623542",
   "description": "Refuses driving the operator's own browser or desktop: the chrome-browser / computer-use skills and any Chrome or computer-use MCP server.",
   "author": {
     "name": "Brand Bridge Media"
