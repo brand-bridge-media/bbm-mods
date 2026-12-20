@@ -35,11 +35,6 @@
       "description": "Guards the refresh run: denies hand-written receipts and Bash publish paths, tracks Pass A freshness, checks Webflow item payloads."
     },
     {
-      "name": "jira-closer",
-      "source": "./claude-mods/jira-closer",
-      "description": "When a session merges a PR, arms auto-merge or hands it to the merge queue (marks it ready or adds the queue / merge-train label), makes it update the PR's Jira ticket (Done after a merge, a state comment while queued); blocks the turn's end once while a ticket is untouched."
-    },
-    {
       "name": "pillar-brief-guard",
       "source": "./claude-mods/pillar-brief-guard",
       "description": "Enforces the pillar-brief rules in any session: article ideas name a parent article, product selection and new article files need an approved (<= 365 days) brief, approvals name an approver."
@@ -63,11 +58,6 @@
       "name": "no-browser-as-me",
       "source": "./claude-mods/no-browser-as-me",
       "description": "Refuses driving the operator's own browser or desktop: the chrome-browser / computer-use skills and any Chrome or computer-use MCP server."
-    },
-    {
-      "name": "recurring-successor-guard",
-      "source": "./claude-mods/recurring-successor-guard",
-      "description": "Refuses closing a recurring Jira ticket (label `recurring` or a 'next due' line) until the session created its successor ticket or scheduled task."
     },
     {
       "name": "reply-footer-check",
@@ -193,11 +183,6 @@
       "name": "pipeline-change-nudge",
       "source": "./claude-mods/pipeline-change-nudge",
       "description": "Advisory only: on the first edit in a session to a bbm-infrastructure pipeline file, asks for the PR's Pipeline change statement and a check that no other pipeline change is in flight (LCH-676)."
-    },
-    {
-      "name": "pipeline-close-question",
-      "source": "./claude-mods/pipeline-close-question",
-      "description": "Advisory only: after an LCH ticket is transitioned, reminds the session that a pipeline story closes only with a comment answering whether it will recur and what prevents it now (LCH-676)."
     },
     {
       "name": "bbm-skills-loader",
