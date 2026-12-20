@@ -1,6 +1,6 @@
 {
   "name": "pillar-brief-guard",
-  "version": "0.1.1792623542",
+  "version": "0.2.1797807962",
   "description": "Enforces the pillar-brief rules in any session: no article idea without a parent article, no product selection or article writing without an approved (<= 365 days) pillar brief, no brief approval without a named approver.",
   "author": {
     "name": "Brand Bridge Media"

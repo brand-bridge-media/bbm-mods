@@ -5,7 +5,7 @@ import { blockReason, contextOf, decisionOf, parseOut, resultText, runArgs, toas
 
 // Why (LCH-528, operator preference: name chats by ticket): a hook cannot read the title, so it puts
 // the rule in front of the model at the two moments it matters: the start, and the moment a ticket
-// key first exists. Text and tests: ./session-title-nudge.py.
+// key first exists (a new bbm-health-issues issue since LC-2141). Text and tests: ./session-title-nudge.py.
 // --- $ helpers. They live in this file because the plugin validator follows $ only into functions
 // declared in the hook's own file (claude-code 2.1.292); ./py.ts stays pure.
 async function runCheck($: any, script: string, payload: unknown): Promise<HookOut | undefined> {
@@ -42,11 +42,15 @@ export const register: Register = on => {
     return note ? { ...ran, additionalContext: [...(ran.additionalContext ?? []), note] } : ran
   }).catch(($, e, next) => next(e))
 
-  on('tool.call', { tool: /^mcp__.*__createJiraIssue$/ }, async ($, e, next) => {
+  // LC-2141: a new infrastructure issue (GitHub MCP issue_write create, or a gh api POST) on bbm-health-issues.
+  // Bash is prefiltered here so ordinary shell commands never start the Python check.
+  on('tool.call', { tool: /^(Bash|mcp__(github|GitHub\w*)__issue_write)$/i }, async ($, e, next) => {
+    const { tool = '', tool_use_id: _id, ...input } = e as any
+    if (tool === 'Bash' && !/bbm-health-issues\/issues/.test(String(input.command ?? ''))) return next(e)
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError) return ran
     const note = contextOf(await runCheck($, 'session-title-nudge.py',
-      { hook_event_name: 'PostToolUse', tool_name: String((e as any).tool), tool_response: resultText(ran) }))
+      { hook_event_name: 'PostToolUse', tool_name: String(tool), tool_input: input, tool_response: resultText(ran) }))
     return note ? { ...ran, context: [...(ran.context ?? []), note] } : ran
   // Fail open: a bug in the mod must never stop a tool call or a turn (runCheck already fails open).
   }).catch(($, e, next) => next(e))

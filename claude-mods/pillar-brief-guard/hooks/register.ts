@@ -3,8 +3,9 @@ import type { Register } from 'claude-code'
 // Why this exists (LC-1731, rulings in memories 2ef2354a / 1c7e219e, LC-1726): operator ruling, 2026-10-08,
 // that memories are suggestions sessions ignore. The pillar-brief rules are enforced here, at the
 // moment they matter, in ANY session (not only refresh runs):
-//   1. a new article idea (Jira LCC, label article-idea) names a parent article that EXISTS, so its
-//      brief can inherit from it;
+//   1. a new article idea (a GitHub issue in a brand-bridge-media repo with label article-idea; it was a Jira
+//      LCC ticket until LC-2141 / bbm-work#2909, Jira being read-only since 2026-12-13) names a parent article
+//      that EXISTS, so its brief can inherit from it;
 //   2. product selection and article writing happen only against an APPROVED pillar brief
 //      (public.pillar_briefs, status='approved', approved_at within 365 days);
 //   3. every approval names a configured human approver (userConfig `approvers`, default the operator).
@@ -17,7 +18,7 @@ import type { Register } from 'claude-code'
 // Triggers are RECOGNISED actions only (tool + argv shapes), never names appearing in text or heredoc bodies.
 // Cost: $0 (one read-only SQL per gated call, no paid API).
 //
-// Not covered (README lists the same): Jira edits that ADD the label later, Webflow MCP
+// Not covered (README lists the same): issue edits that ADD the label later, Webflow MCP
 // writes, other selection writers (write_stage_receipt.py), shell writes built from variables.
 
 const NAME = 'pillar-brief-guard'
@@ -25,7 +26,12 @@ const YEAR_MS = 365 * 86_400_000
 const ALLOW = 'Allow this call'
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const SLUG = /^[a-z0-9][a-z0-9-]{0,119}$/
-const CREATE_ISSUE = /__createJiraIssue$/
+// The GitHub connector's issue create (issue_write method=create; create_issue on older servers), and a
+// `gh api repos/<org>/<repo>/issues` create from Bash (not /issues/<n>, which is an existing issue).
+const CREATE_ISSUE = /^mcp__(github|GitHub\w*)__(issue_write|create_issue)$/i
+const ORG = 'brand-bridge-media'
+const GH_ISSUE_CREATE = /\bgh\s+api\b[^\n]*\brepos\/brand-bridge-media\/[\w.-]+\/issues(?=[\s'"]|$)/i
+const GH_BODY = /(?:^|\s)(?:-f|-F|--field|--raw-field)\s+['"]?body=['"]?([\s\S]*)/
 const DISPATCH = /__actions_run_trigger$/
 const GH_FILE = /__(create_or_update_file|push_files)$/
 const ARTICLE_FILE_SKIP = /^(readme|claude|agents|changelog|license|contributing)\.md$/i
@@ -92,7 +98,7 @@ const approverDeny = (o: Opts, where: string): string =>
 
 // ---------------------------------------------------------------- text helpers
 
-// A Jira description may be Markdown or an ADF document; return the plain text lines.
+// An issue body is Markdown; an ADF-shaped object (the old Jira form) is still flattened, so either reads.
 function plainText(v: unknown): string {
   if (typeof v === 'string') return v
   const out: string[] = []
@@ -110,7 +116,7 @@ function plainText(v: unknown): string {
 }
 
 // `Parent article: <slug>` on a line of its own, tolerating Markdown emphasis/backticks/bullets.
-const PARENT = /^[\s>*_`+-]*parent article[\s*_`]*:[\s*_`]*([a-z0-9][a-z0-9-]*)(?=[\s*_`.,;)]|$)/im
+const PARENT = /^[\s>*_`+-]*parent article[\s*_`]*:[\s*_`]*([a-z0-9][a-z0-9-]*)(?=[\s*_`.,;)'"]|$)/im
 const PLACEHOLDER = /^(none|n-a|na|tbd|todo|unknown|null|nil|slug|parent|xxx+)$/
 
 function parentSlug(description: unknown): string | undefined {
@@ -463,70 +469,79 @@ function ghDispatch(seg: string[]): { wf: string; inputs: Record<string, unknown
 
 // ---------------------------------------------------------------- the hooks
 
+// Rule 1 (both routes): deny without a real parent, deny when the lookup cannot run, else run and add next steps.
+async function ideaGate($: any, o: Opts, e: any, next: any, body: unknown): Promise<any> {
+  const parent = parentSlug(body)
+  if (!parent) {
+    return {
+      deny: say(
+        $,
+        'an article-idea issue must name its parent article so its pillar brief can inherit from it. ' +
+          'Add a line `Parent article: <slug>` to the issue body (the slug of the existing article this idea grows from) and retry.',
+      ),
+    }
+  }
+  try {
+    const found = await sql($, o, `select id from public.articles where slug = '${parent}' limit 1`)
+    if (found.length === 0) {
+      return { deny: say($, `parent article "${parent}" does not exist in public.articles, so a brief cannot inherit from it. Use the slug of an existing article.`) }
+    }
+  } catch (err) {
+    return { deny: say($, `could not check that parent article "${parent}" exists (${err instanceof Error ? err.message : String(err)}), so this call is refused (fail closed). ${FIX_LOOKUP}`) }
+  }
+  const ran: any = await next(e)
+  if (ran.deny !== undefined || ran.isError) return ran
+  return {
+    ...ran,
+    context: [
+      ...(ran.context ?? []),
+      say(
+        $,
+        `article idea created under parent "${parent}". Next: draft the brief from the parent ` +
+          `(brief_stage.py draft --article-slug <new> --parent-slug ${parent}, LC-1728), get the operator's approval, ` +
+          `and only then write or pick products.`,
+      ),
+    ],
+  }
+}
+
+function ideaFail($: any, e: any, next: any): any {
+  return next.called ? { deny: say($, AFTER_FAIL) } : { deny: say($, 'the article-idea check failed, so this call is refused rather than unchecked.') }
+}
+
 export const register: Register = (on, options) => {
   const o = (options ?? {}) as Opts
 
   // Rule 1: article ideas name an EXISTING parent -------------------------------------------
   on('tool.call', { tool: CREATE_ISSUE }, async ($, e: any, next) => {
-    const rawFields = arg(e, 'additional_fields')
-    const fields = asObject(rawFields)
-    // additional_fields that cannot be read hides both the labels and the project: fail closed.
+    const tool = String(e?.tool ?? '')
+    if (/__issue_write$/i.test(tool) && String(arg(e, 'method') ?? '').toLowerCase() !== 'create') return next(e)
+    if (String(arg(e, 'owner') ?? '').toLowerCase() !== ORG) return next(e)
+    // Labels in every shape the tool could take (array, comma/space string, JSON string, {name} objects).
+    // A shape we cannot read is treated as an article idea: fail closed.
     let unreadable = false
-    if (rawFields !== undefined && rawFields !== null && rawFields !== '') {
-      let parsed: unknown = rawFields
-      if (typeof rawFields === 'string') { try { parsed = JSON.parse(rawFields) } catch { parsed = undefined } }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) unreadable = true
-    }
-    const projects = [arg(e, 'projectKey'), asObject(fields.project).key].map(k => String(k ?? '').toUpperCase())
-    if (!projects.includes('LCC') && !(unreadable && !arg(e, 'projectKey'))) return next(e)
-    // Labels in every shape the tool could take (array, comma/space string, {name} objects, top level or
-    // additional_fields). A shape we cannot read is treated as an article idea: fail closed.
-    const raw = [fields.labels, arg(e, 'labels')].filter(v => v !== undefined && v !== null)
+    let raw: unknown = arg(e, 'labels')
+    if (typeof raw === 'string' && raw.trim().startsWith('[')) { try { raw = JSON.parse(raw) } catch { unreadable = true } }
     const labels: string[] = []
-    for (const v of raw) {
-      const items = Array.isArray(v) ? v : typeof v === 'string' ? v.split(/[\s,]+/) : (unreadable = true, [])
+    if (raw !== undefined && raw !== null && !unreadable) {
+      const items = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/[\s,]+/) : (unreadable = true, [])
       for (const it of items) {
         const name = typeof it === 'string' ? it : typeof asObject(it).name === 'string' ? String(asObject(it).name) : (unreadable = true, '')
         if (name) labels.push(name.trim().toLowerCase())
       }
     }
     if (!unreadable && !labels.includes('article-idea')) return next(e)
+    return ideaGate($, o, e, next, arg(e, 'body'))
+  }).catch(ideaFail)
 
-    const parent = parentSlug(arg(e, 'description'))
-    if (!parent) {
-      return {
-        deny: say(
-          $,
-          'an article-idea ticket must name its parent article so its pillar brief can inherit from it. ' +
-            'Add a line `Parent article: <slug>` to the description (the slug of the existing article this idea grows from) and retry.',
-        ),
-      }
-    }
-    try {
-      const found = await sql($, o, `select id from public.articles where slug = '${parent}' limit 1`)
-      if (found.length === 0) {
-        return { deny: say($, `parent article "${parent}" does not exist in public.articles, so a brief cannot inherit from it. Use the slug of an existing article.`) }
-      }
-    } catch (err) {
-      return { deny: say($, `could not check that parent article "${parent}" exists (${err instanceof Error ? err.message : String(err)}), so this call is refused (fail closed). ${FIX_LOOKUP}`) }
-    }
-    const ran: any = await next(e)
-    if (ran.deny !== undefined || ran.isError) return ran
-    return {
-      ...ran,
-      context: [
-        ...(ran.context ?? []),
-        say(
-          $,
-          `article idea created under parent "${parent}". Next: draft the brief from the parent ` +
-            `(brief_stage.py draft --article-slug <new> --parent-slug ${parent}, LC-1728), get the operator's approval, ` +
-            `and only then write or pick products.`,
-        ),
-      ],
-    }
-  }).catch(($, e, next) =>
-    next.called ? { deny: say($, AFTER_FAIL) } : { deny: say($, 'the article-idea check failed, so this call is refused rather than unchecked.') },
-  )
+  // The same rule for `gh api repos/brand-bridge-media/<repo>/issues ... -f labels[]=article-idea -f body=...`.
+  // The body is read from the -f/--field body= value; a body passed any other way (--input, a variable) cannot be
+  // read, so the call is denied with the fix (fail closed).
+  on('tool.call', { tool: 'Bash' }, async ($, e: any, next) => {
+    const cmd = String(arg(e, 'command') ?? '')
+    if (!GH_ISSUE_CREATE.test(cmd) || !/article-idea/i.test(cmd) || /(-X|--method)\s*['"]?GET\b/i.test(cmd)) return next(e)
+    return ideaGate($, o, e, next, GH_BODY.exec(cmd)?.[1] ?? '')
+  }).catch(ideaFail)
 
   // Rules 2(a) and 3(b): workflow dispatch through the GitHub MCP --------------------------
   on('tool.call', { tool: DISPATCH }, async ($, e: any, next) => {

@@ -28,15 +28,34 @@ test('session start carries the naming convention', async ($: any, on: any) => {
   expect(JSON.parse(w.runs[0]!.stdin)).toEqual({ hook_event_name: 'SessionStart' })
 })
 
-test('a new ticket gets the rename reminder, read from the create result', async ($: any, on: any) => {
-  const w = world(on, { stdout: note('PostToolUse', '[mod:session-title-nudge] LCH-9 now exists') })
-  const r: any = await $.tool.call({ tool: 'mcp__Atlassian__createJiraIssue', cloudId: 'c', projectKey: 'LCH' })
-  expect(r.context).toEqual(['[mod:session-title-nudge] LCH-9 now exists'])
-  expect(JSON.parse(w.runs[0]!.stdin).tool_response).toBe('{"key":"LCH-9"}')
+const CREATE = { tool: 'mcp__GitHub_Custom__issue_write', method: 'create', owner: 'brand-bridge-media', repo: 'bbm-health-issues', title: 't' }
+
+test('a new infrastructure issue gets the rename reminder, read from the create result', async ($: any, on: any) => {
+  const w = world(on, { stdout: note('PostToolUse', '[mod:session-title-nudge] HEALTH-9 now exists') })
+  const r: any = await $.tool.call(CREATE as any)
+  expect(r.context).toEqual(['[mod:session-title-nudge] HEALTH-9 now exists'])
+  const sent = JSON.parse(w.runs[0]!.stdin)
+  expect(sent.tool_name).toBe('mcp__GitHub_Custom__issue_write')
+  expect(sent.tool_input).toEqual({ method: 'create', owner: 'brand-bridge-media', repo: 'bbm-health-issues', title: 't' })
+  expect(sent.tool_response).toBe('{"key":"LCH-9"}')
+})
+
+test('a shell command that does not name bbm-health-issues never starts the check', async ($: any, on: any) => {
+  const w = world(on)
+  await $.tool.call({ tool: 'Bash', command: 'ls -la' } as any)
+  expect(w.runs.length).toBe(0)
+  await $.tool.call({ tool: 'Bash', command: 'gh api repos/brand-bridge-media/bbm-health-issues/issues -f title=x' } as any)
+  expect(w.runs.length).toBe(1)
+})
+
+test('LC-2141: a Jira create no longer reaches the check', async ($: any, on: any) => {
+  const w = world(on)
+  await $.tool.call({ tool: 'mcp__Atlassian__createJiraIssue', cloudId: 'c', projectKey: 'LCH' } as any)
+  expect(w.runs.length).toBe(0)
 })
 
 test('a failed check adds nothing', async ($: any, on: any) => {
   world(on, { throws: true })
-  const r: any = await $.tool.call({ tool: 'mcp__Atlassian__createJiraIssue', cloudId: 'c', projectKey: 'LCH' })
+  const r: any = await $.tool.call(CREATE as any)
   expect(r.context).toBeUndefined()
 })

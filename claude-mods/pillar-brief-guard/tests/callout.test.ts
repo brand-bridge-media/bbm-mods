@@ -26,7 +26,7 @@ test('an ask is prefixed and toasted', async ($, on) => {
 
 test('the article-idea next steps (a changed state) are prefixed and toasted', async ($, on) => {
   const w = world(on)
-  const r: any = await $.tool.call({ tool: 'mcp__a__createJiraIssue', projectKey: 'LCC', description: 'Parent article: best-sofas', additional_fields: { labels: ['article-idea'] } } as any)
+  const r: any = await $.tool.call({ tool: 'mcp__github__issue_write', method: 'create', owner: 'brand-bridge-media', repo: 'bbm-work', body: 'Parent article: best-sofas', labels: ['article-idea'] } as any)
   expect(String(r.context?.[0])).toMatch(/^\[mod:pillar-brief-guard\] /)
   expect(w.toasts).toEqual([r.context[0]])
 })

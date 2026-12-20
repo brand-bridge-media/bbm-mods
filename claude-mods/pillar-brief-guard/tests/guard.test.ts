@@ -2,12 +2,12 @@ import { test, expect } from 'claude-code/testing'
 
 import { world, iso, DAY, RUN, ARTICLE } from './fixture'
 
-const JIRA = 'mcp__claude_ai_Atlassian__createJiraIssue'
+const ISSUE = 'mcp__GitHub_Custom__issue_write'
 const DISPATCH = 'mcp__github__actions_run_trigger'
 const FIX = 'connect the Supabase MCP so the approved pillar brief can be checked; nothing selects products without it'
-const idea = (description: unknown, over: Record<string, unknown> = {}) => ({
-  tool: JIRA, cloudId: 'x', projectKey: 'LCC', issueTypeName: 'Task', summary: 'idea',
-  description, additional_fields: { labels: ['article-idea'] }, ...over,
+const idea = (body: unknown, over: Record<string, unknown> = {}) => ({
+  tool: ISSUE, method: 'create', owner: 'brand-bridge-media', repo: 'bbm-work', title: 'idea',
+  body, labels: ['article-idea', 'track:seo'], ...over,
 }) as any
 const dispatch = (workflow_id: string, inputs: Record<string, unknown>) =>
   ({ tool: DISPATCH, method: 'run_workflow', owner: 'o', repo: 'r', ref: 'main', workflow_id, inputs }) as any
@@ -19,7 +19,7 @@ const b64 = (s: string) => btoa(s)
 
 // ---- rule 1: article ideas name an EXISTING parent -------------------------------------------
 
-test('article-idea without a parent line is denied, and nothing reaches Jira', async ($, on) => {
+test('article-idea without a parent line is denied, and nothing reaches GitHub', async ($, on) => {
   const w = world(on)
   const r: any = await $.tool.call(idea('A great idea about cat trees.'))
   expect(r.deny).toMatch(/^\[mod:pillar-brief-guard\] /)
@@ -67,49 +67,76 @@ test('an unreadable parent lookup denies with the connect-MCP message', async ($
   expect(w.reached.length).toBe(0)
 })
 
-test('unreadable additional_fields fails closed: the labels and the project may be inside it', async ($, on) => {
+test('other owners, issue updates, or an idea without the label are untouched', async ($, on) => {
   const w = world(on)
-  for (const over of [
-    { additional_fields: 'not-json' },
-    { additional_fields: 'not-json', projectKey: undefined },
-    { additional_fields: 42 },
-  ]) {
-    const r: any = await $.tool.call(idea('no parent here', over))
-    expect(r.deny, JSON.stringify(over)).toContain('Parent article')
-  }
-  // a known non-LCC project is still left alone, whatever its fields look like
-  expect(((await $.tool.call(idea('no parent', { projectKey: 'LC', additional_fields: 'not-json' }))) as any).deny).toBeUndefined()
-  expect(w.reached.length).toBe(1)
-})
-
-test('other projects, or LCC without the label, are untouched', async ($, on) => {
-  const w = world(on)
-  const a: any = await $.tool.call(idea('no parent', { projectKey: 'LC' }))
-  const b: any = await $.tool.call(idea('no parent', { additional_fields: { labels: ['bug'] } }))
-  const c: any = await $.tool.call(idea('no parent', { additional_fields: undefined }))
-  for (const r of [a, b, c]) { expect(r.deny).toBeUndefined(); expect(r.context).toBeUndefined() }
+  const a: any = await $.tool.call(idea('no parent', { owner: 'someone-else' }))
+  const b: any = await $.tool.call(idea('no parent', { labels: ['bug'] }))
+  const c: any = await $.tool.call(idea('no parent', { labels: undefined }))
+  const d: any = await $.tool.call(idea('no parent', { method: 'update', issue_number: 5 }))
+  for (const r of [a, b, c, d]) { expect(r.deny).toBeUndefined(); expect(r.context).toBeUndefined() }
   expect(w.toasts.length).toBe(0)
   expect(w.queries.length).toBe(0)
+  expect(w.reached.length).toBe(4)
 })
 
 test('article-idea labels in any shape are recognised; an unreadable shape fails closed', async ($, on) => {
   const w = world(on)
   const shapes: Record<string, unknown>[] = [
-    { additional_fields: { labels: 'article-idea' } },
-    { additional_fields: { labels: 'bug, Article-Idea' } },
-    { additional_fields: { labels: [{ name: 'article-idea' }] } },
-    { additional_fields: undefined, labels: ['article-idea'] },
-    { additional_fields: { labels: { odd: true } } },
-    { additional_fields: JSON.stringify({ labels: ['article-idea'] }) },
-    { projectKey: undefined, additional_fields: { project: { key: 'lcc' }, labels: ['article-idea'] } },
+    { labels: 'article-idea' },
+    { labels: 'bug, Article-Idea' },
+    { labels: [{ name: 'article-idea' }] },
+    { labels: '["article-idea"]' },
+    { labels: '[not json' },
+    { labels: { odd: true } },
+    { labels: [42] },
+    { tool: 'mcp__github__create_issue', method: undefined },
+    { owner: 'Brand-Bridge-Media' },
   ]
   for (const over of shapes) {
     const r: any = await $.tool.call(idea('no parent here', over))
     expect(r.deny, JSON.stringify(over)).toContain('Parent article')
   }
   expect(w.reached.length).toBe(0)
-  const ok: any = await $.tool.call(idea('no parent here', { additional_fields: { labels: 'bug, docs' } }))
+  const ok: any = await $.tool.call(idea('no parent here', { labels: 'bug, docs' }))
   expect(ok.deny).toBeUndefined()
+})
+
+test('LC-2141: a Jira create is no longer this rule\'s business', async ($, on) => {
+  const w = world(on)
+  const r: any = await $.tool.call({ tool: 'mcp__claude_ai_Atlassian__createJiraIssue', projectKey: 'LCC', description: 'no parent',
+    additional_fields: { labels: ['article-idea'] } } as any)
+  expect(r.deny).toBeUndefined()
+  expect(w.reached.length).toBe(1)
+})
+
+test('gh api: an article-idea issue create needs the parent line in its body', async ($, on) => {
+  const w = world(on)
+  const base = "gh api repos/brand-bridge-media/bbm-work/issues -f title=idea -f 'labels[]=article-idea' "
+  const no: any = await $.tool.call(bash(base + "-f body='A cat tree idea'"))
+  expect(no.deny).toContain('Parent article: <slug>')
+  const hidden: any = await $.tool.call(bash(base + '--input body.json'))
+  expect(hidden.deny).toContain('Parent article: <slug>')
+  const yes: any = await $.tool.call(bash(base + "-f body='Why now.\nParent article: best-sofas'"))
+  expect(yes.deny).toBeUndefined()
+  expect(String(yes.context?.[0])).toContain('--parent-slug best-sofas')
+  const inline: any = await $.tool.call(bash(base + '--raw-field "body=Parent article: best-sofas"'))
+  expect(inline.deny).toBeUndefined()
+  expect(w.reached.length).toBe(2)
+})
+
+test('gh api: other issue calls are untouched', async ($, on) => {
+  const w = world(on)
+  for (const cmd of [
+    "gh api repos/brand-bridge-media/bbm-work/issues -f title=x -f body='no parent'",
+    "gh api repos/brand-bridge-media/bbm-work/issues/5/comments -f body='article-idea, no parent'",
+    "gh api repos/brand-bridge-media/bbm-work/issues/5 -X PATCH -f 'labels[]=article-idea'",
+    "gh api -X GET 'repos/brand-bridge-media/bbm-work/issues?labels=article-idea'",
+    "gh api repos/someone/else/issues -f 'labels[]=article-idea' -f body=x",
+  ]) {
+    const r: any = await $.tool.call(bash(cmd))
+    expect(r.deny, cmd).toBeUndefined()
+  }
+  expect(w.reached.length).toBe(5)
 })
 
 // ---- rule 2: shortlist dispatch --------------------------------------------------------------
@@ -576,15 +603,6 @@ test('D2: bash -lc / -ec / -xc payloads are re-tokenised', async ($, on) => {
   expect(w.reached.length).toBe(0)
   const ok: any = await $.tool.call(bash('git commit -lc "python3 product_shortlist.py --run-id ' + RUN + '"'))
   expect(ok.deny).toBeDefined() // `git commit -lc "..."` is still shell-shaped to us: fail-safe, documented
-})
-
-test('D3: additional_fields that is present but does not parse to an object is unreadable', async ($, on) => {
-  const w = world(on)
-  for (const af of ['"just a string"', '[1,2]', '12', 'null-ish', true, ['article-idea']]) {
-    const r: any = await $.tool.call(idea('no parent here', { additional_fields: af }))
-    expect(r.deny, JSON.stringify(af)).toContain('Parent article')
-  }
-  expect(w.reached.length).toBe(0)
 })
 
 test('D4: a comment apostrophe, a here-string and arithmetic << never hide the next-line command', async ($, on) => {

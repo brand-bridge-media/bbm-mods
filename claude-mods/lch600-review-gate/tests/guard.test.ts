@@ -81,21 +81,52 @@ test('a ci-speed row from a query not on track_requests is not recorded (review 
   expect(JSON.parse(w.runs[0]!.stdin).transcript_rows.length).toBe(0)
 })
 
-test('a Jira skip through the executeWrite runner is recorded (review finding 2)', async ($: any, on: any) => {
-  const w = world(on, { stdout: '' }, '{"id": "1"}')
-  await $.tool.call({ tool: 'mcp__Atlassian_MCP__executeWrite', name: 'addCommentToJiraIssue', cloudId: 'c', inputs: { issueIdOrKey: 'LC-1', commentBody: 'Skipping LCH-600 review: incident hotfix' } })
-  await $.tool.call({ tool: 'mcp__Atlassian_MCP__executeWrite', name: 'editJiraIssue', cloudId: 'c', inputs: { issueIdOrKey: 'LC-1' } })
+test('a skip comment through the GitHub connector is recorded (LC-2141)', async ($: any, on: any) => {
+  const w = world(on, { stdout: '' }, '{"id": 1}')
+  await $.tool.call({ tool: 'mcp__GitHub_Custom__add_issue_comment', owner: 'brand-bridge-media', repo: 'bbm-work', issue_number: 1, body: 'Skipping LCH-600 review: incident hotfix' })
   await $.tool.call({ tool: 'mcp__github__create_pull_request', ...PR })
   expect(JSON.parse(w.runs[0]!.stdin).transcript_rows.length).toBe(2)
 })
 
-test('a v2 Jira skip comment (addOrEditJiraIssueComment) is recorded; a v2 read is not (LC-2118)', async ($: any, on: any) => {
+test('a gh api skip comment from Bash is recorded; other Bash calls are not (LC-2141)', async ($: any, on: any) => {
+  const w = world(on, { stdout: '' }, '{"id": 1}')
+  await $.tool.call({ tool: 'Bash', command: "gh api repos/brand-bridge-media/bbm-work/issues/2909/comments -f body='Skipping LCH-600 review: incident hotfix'" })
+  await $.tool.call({ tool: 'Bash', command: "gh api repos/brand-bridge-media/bbm-work/issues/2909/comments -f body='hello'" })
+  await $.tool.call({ tool: 'Bash', command: 'ls -la' })
+  await $.tool.call({ tool: 'mcp__github__create_pull_request', ...PR })
+  const rows = JSON.parse(w.runs[0]!.stdin).transcript_rows
+  expect(rows.length).toBe(2)
+  expect(rows[0].message.content[0].name).toBe('Bash')
+})
+
+test('a 50 KB command of repeated comment paths is prefiltered fast (desk review #973 item 3)', async ($: any, on: any) => {
+  const w = world(on, { stdout: '' }, '{"id": 1}')
+  const big = 'gh api repos/o/r/issues/1/comments '.repeat(1500)
+  const t0 = Date.now()
+  await $.tool.call({ tool: 'Bash', command: big })
+  await $.tool.call({ tool: 'Bash', command: big + ' Skippin' })
+  await $.tool.call({ tool: 'Bash', command: big + ' Skipping LCH-600 review: x' })
+  await $.tool.call({ tool: 'Bash', command: big.replace(/comments/g, 'pulls') })
+  expect(Date.now() - t0).toBeLessThan(500)
+  await $.tool.call({ tool: 'mcp__github__create_pull_request', ...PR })
+  // only the call that really carries the marker is recorded (one tool_use row and one tool_result row)
+  expect(JSON.parse(w.runs.at(-1)!.stdin).transcript_rows.length).toBe(2)
+})
+
+test('a recorder error after the call ran never runs the command twice (desk review #973 item 3)', async ($: any, on: any) => {
+  const w = world(on, { stdout: '' }, '{"id": 1}')
+  on('store.set', () => { throw new Error('store down') })
+  on('session.id', () => { throw new Error('no id') })
+  await $.tool.call({ tool: 'Bash', command: "gh api repos/brand-bridge-media/bbm-work/issues/1/comments -f body='Skipping LCH-600 review: incident hotfix'" })
+  expect(w.reached.length).toBe(1)
+})
+
+test('a Jira skip comment is no longer recorded (LC-2141)', async ($: any, on: any) => {
   const w = world(on, { stdout: '' }, '{"data":{"commentId":"1"}}')
   await $.tool.call({ tool: 'mcp__Atlassian_MCP__addOrEditJiraIssueComment', cloudId: 'c', issueIdOrKey: 'LC-1', commentBody: 'Skipping LCH-600 review: incident hotfix' })
-  await $.tool.call({ tool: 'mcp__Atlassian_MCP__getJiraIssue', cloudId: 'c', issueIdOrKey: 'LC-5' })
+  await $.tool.call({ tool: 'mcp__Atlassian_MCP__executeWrite', name: 'addCommentToJiraIssue', cloudId: 'c', inputs: { issueIdOrKey: 'LC-1', commentBody: 'Skipping LCH-600 review: incident hotfix' } })
   await $.tool.call({ tool: 'mcp__github__create_pull_request', ...PR })
-  // the comment and the PR call itself are rows; the v2 read is not
-  expect(JSON.parse(w.runs[0]!.stdin).transcript_rows.length).toBe(2)
+  expect(JSON.parse(w.runs[0]!.stdin).transcript_rows.length).toBe(0)
 })
 
 test('a query result without a ci-speed row is not recorded',async ($: any, on: any) => {

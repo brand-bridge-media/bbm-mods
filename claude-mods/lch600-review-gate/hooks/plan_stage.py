@@ -6,8 +6,9 @@ review (paths.json `gate`, minus the pure-addition and generated-file rules), it
 speed desk has approved the session's PLAN. The permit is in this session's own recorded calls:
   * board: a read of `v_track_request_messages` whose newest `ci-speed` response carries verdict `accepted` or
     `ship_after_fixes` (the desk's `respond` payload); `not_yet` / `needs_info` mean revise and follow up;
-  * `Skipping LCH-600 review: <reason>` commented on the ticket (urgent fixes; the reason is on record). Since
-    LC-2265 this is the only Jira path left: the Jira request/feedback exchange no longer grants a permit.
+  * `Skipping LCH-600 review: <reason>` commented on the story's GitHub issue (urgent fixes; the reason is on
+    record). LC-2141 (bbm-work#2909) moved it from a Jira comment to a GitHub issue comment, Jira being read-only
+    since 2026-12-13: the GitHub connector's add_issue_comment, or `gh api repos/O/R/issues/N/comments -f body=...`.
 Until then each gated edit is denied with the next step: post the plan, or wait for the answer and read it.
 
 WHY. Operator decision (2026-11-19, LCH-744): "no one starts building without the building permit". The PR-stage gate
@@ -50,12 +51,23 @@ RUBRIC = "scripts/ci/lch600_review_desk.md (Plan review rubric)"
 ASK_SQL = re.compile(r"ask_track\s*\(\s*'ci-speed'", re.I)
 SQL_TOOL = re.compile(r"^mcp__Supabase\w*__execute_sql$")
 SEND_TOOL = re.compile(r"^mcp__claude-code-remote__send_message$")
-COMMENT_TOOL = re.compile(r"^mcp__Atlassian\w*__(addCommentToJiraIssue|addOrEditJiraIssueComment)$")
+# LC-2141: the urgent skip is a GitHub issue comment (Jira is read-only). Two routes write one: the connector, and
+# `gh api` from Bash (the route most project threads have). Only the two tracker repos count (desk review #973 item 2).
+COMMENT_TOOL = re.compile(r"^mcp__(github|GitHub\w*)__add_issue_comment$", re.I)
+SKIP_REPOS = ("brand-bridge-media/bbm-work", "brand-bridge-media/bbm-health-issues")
+# A Bash skip is ONE plain `gh api` command (an optional leading `cd <dir> &&` allowed) that POSTs a new comment:
+# .../issues/<n>/comments, never an edit (.../comments/<id>) or a read (-X GET). Anything chained, piped, commented
+# or substituted is refused, because for Bash the "result" is the session's own stdout and `echo '{"id":1}'` after
+# a `#` or `||` could forge it (desk review #973 item 1).
+GH_CMD = re.compile(r"^\s*(?:cd\s+[^\s;&|#`$()]+\s*&&\s*)?gh\s+api\s")
+GH_COMMENT = re.compile(r"\brepos/([\w.-]+/[\w.-]+)/issues/(\d+)/comments(?![/\w])")
+GH_GET = re.compile(r"(-X|--method)[\s=]*['\"]?GET\b", re.I)
+GH_UNSAFE = re.compile(r"[;|#`\n]|&&|\$\(")
+# The body field on the same line: -f/-F/--field/--raw-field body=..., quoted around the pair or after the `=`.
+# A multi-line (heredoc) body or --input - is not read, so it never grants (desk review #973 item 4).
+GH_BODY = re.compile(r"""(?:^|\s)(?:-f|-F|--field|--raw-field)\s+['"]?body=['"]?(.*)""")
 # Same 10-character reason rule as the PR body's `LCH-600-Review: skipped <reason>` (review finding 4).
 SKIP = re.compile(r"^\s*Skipping LCH-600 review:\s*\S.{9,}", re.I)
-# The Atlassian MCP's generic runner carries the same comment as executeWrite {name, inputs} (review finding 2).
-RUNNER_TOOL = re.compile(r"^mcp__Atlassian\w*__executeWrite$")
-COMMENT_OPS = ("addCommentToJiraIssue", "addOrEditJiraIssueComment")
 STEP_TIMEOUT = 5
 
 
@@ -107,25 +119,52 @@ def permit(rows: list[dict]) -> str:
             verdicts = VERDICT.findall(text)
             if verdicts:
                 state = "granted" if set(verdicts) <= set(gate.APPROVED) else "posted"
-    # Urgent skip (LC-2265 kept only this Jira path): this session's own comment that STARTS with the skip marker,
-    # counted only when Jira returned the comment's id (the write landed).
+    # Urgent skip: this session's own GitHub issue comment that STARTS with the skip marker, counted only when
+    # GitHub returned the new comment's id (the write landed).
     for name, inp, text in transcript_reader.tool_calls_with_results(rows):
         inp = inp if isinstance(inp, dict) else {}
-        if RUNNER_TOOL.match(name) and inp.get("name") in COMMENT_OPS and isinstance(inp.get("inputs"), dict):
-            name, inp = "mcp__Atlassian__" + str(inp["name"]), inp["inputs"]
-        if COMMENT_TOOL.match(name) and SKIP.match(str(inp.get("commentBody") or inp.get("body") or "")) \
-                and _comment_landed(text):
+        where = _skip_body(name, inp)
+        if where and _comment_landed(text, where, name == "Bash"):
             return "granted"
     return state
 
 
-def _comment_landed(text) -> bool:
-    """Jira returned the new comment's id: v1 {"id": ...}; v2 (LC-2118) {"data": {"commentId": ...}}."""
+def _skip_body(name: str, inp: dict) -> tuple[str, str] | None:
+    """(owner/repo, issue number) when the call writes a new comment on a tracker issue whose body starts with the
+    skip marker and a 10-character reason; None otherwise."""
+    if COMMENT_TOOL.match(name):
+        repo = f"{inp.get('owner') or ''}/{inp.get('repo') or ''}".lower()
+        if repo in SKIP_REPOS and SKIP.match(str(inp.get("body") or "")):
+            return repo, str(inp.get("issue_number") or "")
+        return None
+    if name == "Bash":
+        cmd = str(inp.get("command") or "")
+        # The cd prefix is allowed by GH_CMD; strip it before looking for chaining in the rest.
+        rest = re.sub(r"^\s*cd\s+\S+\s*&&", "", cmd, count=1)
+        m = GH_COMMENT.search(cmd)
+        if not GH_CMD.match(cmd) or not m or GH_GET.search(cmd) or GH_UNSAFE.search(rest):
+            return None
+        b = GH_BODY.search(cmd)
+        if m.group(1).lower() in SKIP_REPOS and b and SKIP.match(b.group(1)):
+            return m.group(1).lower(), m.group(2)
+    return None
+
+
+def _comment_landed(text, where: tuple[str, str], bash: bool) -> bool:
+    """GitHub answered with the new comment: a JSON object with an id. For Bash, whose "result" is the session's own
+    stdout, also an html_url pointing at github.com/<owner>/<repo>/issues/<n>#issuecomment-<the same id>. The
+    connector's answer comes from the connector itself and may be its minimal {id, url} form, so the id suffices.
+    What a determined forger can still do: run a real `gh api` POST of the marker comment (that IS a skip on record,
+    which is the point), or put a fake `gh` earlier on PATH. The second is outside what a hook can see; the comment
+    stays on the issue either way, and the PR-stage gate still needs its own `LCH-600-Review:` line."""
     obj = gate._json(text)
-    if not isinstance(obj, dict):
+    if not isinstance(obj, dict) or not obj.get("id"):
         return False
-    data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
-    return bool(obj.get("id") or obj.get("commentId") or data.get("commentId") or data.get("id"))
+    if not bash:
+        return True
+    repo, num = where
+    url = str(obj.get("html_url") or "").lower()
+    return url == f"https://github.com/{repo}/issues/{num}#issuecomment-{obj['id']}"
 
 
 def _run(argv: list) -> tuple[int, str]:
@@ -170,7 +209,7 @@ def ask_text(rel: str, state: str = "none") -> str:
             "`accepted` or `ship_after_fixes`: build, applying its points. `not_yet` or `needs_info`: revise the plan, "
             "`select public.follow_up(<id>, '<your session id>', 'PLAN v2: <what changed>');`, ring the desk again "
             "and wait. No answer after 60 minutes: give the operator a NEEDS YOU line naming the request id.\n"
-            "Urgent fix that cannot wait: comment `Skipping LCH-600 review: <reason>` on the ticket.")
+            "Urgent fix that cannot wait: comment `Skipping LCH-600 review: <reason>` on the story's GitHub issue.")
     return head + (
         "1. Post the plan (about a minute): execute_sql `select public.ask_track('ci-speed', 'speed-review', 'PLAN: "
         "<ticket>: <what you will change and why; the files; seconds added per PR and which check it replaces; "
@@ -180,7 +219,7 @@ def ask_text(rel: str, state: str = "none") -> str:
         "starting `PLAN:` with the same content.\n"
         f"2. Check your plan against the rubric in {RUBRIC} while you wait; do work that does not touch these files.\n"
         f"3. When the desk rings back, read its answer: {READ_ANSWER} The permit is `accepted` or `ship_after_fixes`.\n"
-        "Urgent fix that cannot wait: comment `Skipping LCH-600 review: <reason>` on the ticket. A branch named "
+        "Urgent fix that cannot wait: comment `Skipping LCH-600 review: <reason>` on the story's GitHub issue. A branch named "
         "lch<N>-... is exempt.")
 
 
@@ -325,55 +364,63 @@ def _selftest() -> int:
         (send, {"session_id": "session_other", "message": "PLAN: x"}, "delivered"))), "posted")
     check("nothing: a desk message with no plan", permit(_row_calls(
         (send, {"session_id": "session_desk", "message": "hello"}, "delivered"))), "none")
-    add = "mcp__Atlassian__addCommentToJiraIssue"
-    check("nothing: a Jira review request no longer counts (LC-2265)", permit(_row_calls(
-        (add, {"issueIdOrKey": "LC-1", "commentBody": "[LCH-600 review request] plan: ..."}, '{"id": "100"}'))), "none")
-    check("granted: stated skip", permit(_row_calls(
-        (add, {"issueIdOrKey": "LC-1", "commentBody": "Skipping LCH-600 review: incident hotfix"}, '{"id": "1"}'))), "granted")
-    check("nothing: a skip quoted mid-text", permit(_row_calls(
-        (add, {"issueIdOrKey": "LC-1", "commentBody": "maybe Skipping LCH-600 review: later"}, '{"id": "1"}'))), "none")
-    check("nothing: a skip write that did not land", permit(_row_calls(
-        (add, {"issueIdOrKey": "LC-1", "commentBody": "Skipping LCH-600 review: incident hotfix"}, '{"error": true}'))), "none")
-    run = "mcp__Atlassian_MCP__executeWrite"
-    check("granted: skip through the executeWrite runner (review finding 2)", permit(_row_calls(
-        (run, {"name": "addCommentToJiraIssue", "cloudId": "c", "inputs": {"issueIdOrKey": "LC-1",
-               "commentBody": "Skipping LCH-600 review: incident hotfix"}}, '{"id": "1"}'))), "granted")
-    check("nothing: executeWrite of another operation", permit(_row_calls(
-        (run, {"name": "editJiraIssue", "cloudId": "c", "inputs": {"issueIdOrKey": "LC-1",
-               "commentBody": "Skipping LCH-600 review: incident hotfix"}}, '{"id": "1"}'))), "none")
-    check("nothing: executeWrite whose inputs are not an object", permit(_row_calls(
-        (run, {"name": "addCommentToJiraIssue", "cloudId": "c", "inputs": "Skipping LCH-600 review: incident hotfix"},
-         '{"id": "1"}'))), "none")
-    check("granted: a direct comment's own body counts, not a nested runner-shaped field", permit(_row_calls(
-        (add, {"issueIdOrKey": "LC-1", "commentBody": "Skipping LCH-600 review: incident hotfix",
-               "name": "addCommentToJiraIssue", "inputs": {"commentBody": "no"}}, '{"id": "1"}'))), "granted")
-    # LC-2118: v2 addOrEditJiraIssueComment answers {"data": {"commentId": ...}} (captured 2026-11-23 on LC-1968).
-    add2 = "mcp__Atlassian_MCP__addOrEditJiraIssueComment"
-    v2ok = '{"data":{"message":"Comment added to LC-1968 successfully","commentId":"203273","body":"x","appliedContentFormat":"markdown"}}'
+    add = "mcp__GitHub_Custom__add_issue_comment"
     skip = "Skipping LCH-600 review: incident hotfix"
-    check("granted: v2 stated skip (data.commentId)", permit(_row_calls(
-        (add2, {"issueIdOrKey": "LC-1", "commentBody": skip}, v2ok))), "granted")
-    check("granted: v1 stated skip still reads id", permit(_row_calls(
-        (add, {"issueIdOrKey": "LC-1", "commentBody": skip}, '{"id": "7"}'))), "granted")
-    check("nothing: v2 skip quoted mid-text", permit(_row_calls(
-        (add2, {"issueIdOrKey": "LC-1", "commentBody": "maybe " + skip}, v2ok))), "none")
-    check("nothing: v2 skip write that did not land", permit(_row_calls(
-        (add2, {"issueIdOrKey": "LC-1", "commentBody": skip}, '{"error": true}'))), "none")
-    check("nothing: v2 data with no comment id", permit(_row_calls(
-        (add2, {"issueIdOrKey": "LC-1", "commentBody": skip}, '{"data":{"message":"nope"}}'))), "none")
-    check("nothing: a result that is not JSON", permit(_row_calls(
-        (add2, {"issueIdOrKey": "LC-1", "commentBody": skip}, "Comment added"))), "none")
-    check("nothing: a result that is a JSON list", permit(_row_calls(
-        (add2, {"issueIdOrKey": "LC-1", "commentBody": skip}, '[{"commentId": "1"}]'))), "none")
-    check("nothing: v2 data that is not an object", permit(_row_calls(
-        (add2, {"issueIdOrKey": "LC-1", "commentBody": skip}, '{"data":"x"}'))), "none")
-    check("granted: v2 skip through the executeWrite runner", permit(_row_calls(
-        (run, {"name": "addOrEditJiraIssueComment", "cloudId": "c", "inputs": {"issueIdOrKey": "LC-1",
-               "commentBody": skip}}, v2ok))), "granted")
+    ok = '{"id": 7894715397, "html_url": "https://github.com/brand-bridge-media/bbm-work/issues/1#issuecomment-7894715397"}'
+    bw = {"owner": "brand-bridge-media", "repo": "bbm-work", "issue_number": 1}
+    check("granted: stated skip through the GitHub connector", permit(_row_calls((add, {**bw, "body": skip}, ok))), "granted")
+    check("granted: the github server name and the connector's minimal {id, url} answer", permit(_row_calls(
+        ("mcp__github__add_issue_comment", {**bw, "repo": "bbm-health-issues", "body": skip}, '{"id": 3, "url": "x"}'))), "granted")
+    check("nothing: a comment in another repo (desk review #973 item 2)", permit(_row_calls(
+        (add, {**bw, "owner": "someone", "repo": "scratch", "body": skip}, ok))), "none")
+    check("nothing: a review request comment is not a skip", permit(_row_calls(
+        (add, {**bw, "body": "[LCH-600 review request] plan: ..."}, ok))), "none")
+    check("nothing: a skip quoted mid-text", permit(_row_calls((add, {**bw, "body": "maybe " + skip}, ok))), "none")
+    check("nothing: a skip write that did not land", permit(_row_calls((add, {**bw, "body": skip}, '{"error": true}'))), "none")
+    check("nothing: a result that is not JSON", permit(_row_calls((add, {**bw, "body": skip}, "Comment added"))), "none")
+    check("nothing: a result that is a JSON list", permit(_row_calls((add, {**bw, "body": skip}, '[{"id": 1}]'))), "none")
     check("nothing: a reason under 10 characters (review finding 4)", permit(_row_calls(
-        (add, {"issueIdOrKey": "LC-1", "commentBody": "Skipping LCH-600 review: x"}, '{"id": "1"}'))), "none")
-    check("nothing: a skip with no reason", permit(_row_calls(
-        (add, {"issueIdOrKey": "LC-1", "commentBody": "Skipping LCH-600 review:"}, '{"id": "1"}'))), "none")
+        (add, {**bw, "body": "Skipping LCH-600 review: x"}, ok))), "none")
+    check("nothing: a skip with no reason", permit(_row_calls((add, {**bw, "body": "Skipping LCH-600 review:"}, ok))), "none")
+    check("nothing: another connector call carrying the body", permit(_row_calls(
+        ("mcp__GitHub_Custom__issue_write", {**bw, "method": "update", "body": skip}, ok))), "none")
+    check("LC-2141: a Jira comment no longer grants", permit(_row_calls(
+        ("mcp__Atlassian_MCP__addOrEditJiraIssueComment", {"issueIdOrKey": "LC-1", "commentBody": skip, "body": skip},
+         '{"id": "1"}'))), "none")
+    gh = "gh api repos/brand-bridge-media/bbm-work/issues/2909/comments "
+    real = '{"id": 55, "html_url": "https://github.com/brand-bridge-media/bbm-work/issues/2909#issuecomment-55"}'
+    for label, cmd in (("-f body=", gh + "-f body='" + skip + "'"), ("-f 'body=...'", gh + "-f 'body=" + skip + "'"),
+                       ("--raw-field", gh + '--raw-field "body=' + skip + '"'), ("-X POST", gh + "-X POST -F body=\"" + skip + "\""),
+                       ("cd prefix", "cd /w/bbm-infrastructure && " + gh + "-f body='" + skip + "'")):
+        check(f"granted: gh api skip comment ({label})", permit(_row_calls(("Bash", {"command": cmd}, real))), "granted")
+    cmd = gh + "-f body='" + skip + "'"
+    for label, bad in (("a bare id (stdout is forgeable)", '{"id": 55}'),
+                       ("an html_url for another issue", real.replace("/2909#", "/1#")),
+                       ("an html_url for another repo", real.replace("bbm-work", "bbm-content")),
+                       ("an html_url whose comment id differs", real.replace("issuecomment-55", "issuecomment-56")),
+                       ("a 404", "gh: Not Found (HTTP 404)")):
+        check(f"nothing: gh api skip whose result is {label}", permit(_row_calls(("Bash", {"command": cmd}, bad))), "none")
+    # Desk review #973 item 1: the forging shapes it found, each with a result that would otherwise pass.
+    for label, bad in (("echo of the command", "echo 'gh api repos/brand-bridge-media/bbm-work/issues/2909/comments -f body=\"" + skip + "\"'"),
+                       ("echo then a # comment", "echo '" + real + "' # " + cmd),
+                       ("|| echo fallback", cmd + " || echo '" + real + "'"),
+                       ("; echo", cmd + "; echo '" + real + "'"),
+                       ("&& echo", cmd + " && echo '" + real + "'"),
+                       ("a pipe", cmd + " | cat"),
+                       ("$(...) substitution", cmd + " $(echo x)"),
+                       ("a second line", "true\n" + cmd),
+                       ("another repo", cmd.replace("bbm-work", "scratch")),
+                       ("-X GET", gh + "-X GET -f body='" + skip + "'"),
+                       ("--method=GET", gh + "--method=GET -f body='" + skip + "'"),
+                       ("a comment edit", "gh api -X PATCH repos/brand-bridge-media/bbm-work/issues/comments/5 -f body='" + skip + "'"),
+                       ("another body", gh + "-f body='hello world, all fine'"),
+                       ("a body from --input", gh + "--input body.json")):
+        check(f"nothing: gh api forging shape ({label})", permit(_row_calls(("Bash", {"command": bad}, real))), "none")
+    check("nothing: a Bash call with no command", permit(_row_calls(("Bash", {}, real))), "none")
+    check("_skip_body names the repo and issue (connector)", _skip_body(add, {**bw, "issue_number": 7, "body": skip}),
+          ("brand-bridge-media/bbm-work", "7"))
+    check("_skip_body names the repo and issue (gh api)", _skip_body("Bash", {"command": cmd}),
+          ("brand-bridge-media/bbm-work", "2909"))
     check("nothing: nothing recorded", permit([]), "none")
 
     # Locating the file.
