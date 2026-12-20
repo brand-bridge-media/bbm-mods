@@ -65,16 +65,22 @@ NOTHING_FILED = re.compile(r"^nothing filed\s*\(\s*\d+\s+minor\s*,\s*below the b
                            re.IGNORECASE)
 SEP = r"\s*[·•|]\s*"
 LCC_ROW = r"lcc_issues(?:\s*(?:row)?\s*[#:/]?\s*[\w-]+)"
-BULLET = re.compile(rf"^(?P<ref>{KEY}|{LCC_ROW})\s*\((?P<name>[^)]*\S[^)]*)\){SEP}(?P<epic>[^·•|]*\S[^·•|]*?)"
+# LC-2141 (2026-12-20): trackers moved to GitHub Issues on 2026-12-13, and the operator's footer names an issue by its
+# link, e.g. `[health #42](https://github.com/brand-bridge-media/bbm-health-issues/issues/42)`, or as `bbm-work#2890`.
+GH_LINK = r"\[[^\]]*\]\(https?://github\.com/[\w.-]+/[\w.-]+/issues/\d+[^)]*\)"
+GH_SHORT = r"(?:[\w.-]+/)?[\w.-]+\s?#\d+"
+GH_URL = re.compile(r"github\.com/[\w.-]+/([\w.-]+)/issues/(\d+)", re.IGNORECASE)
+GH_SHORT_RE = re.compile(r"^(?:[\w.-]+/)?([\w.-]+)\s?#(\d+)$")
+BULLET = re.compile(rf"^(?P<ref>{KEY}|{LCC_ROW}|{GH_LINK}|{GH_SHORT})\s*\((?P<name>[^)]*\S[^)]*)\){SEP}(?P<epic>[^·•|]*\S[^·•|]*?)"
                     rf"{SEP}(?P<urgency>now|this week|someday){SEP}(?P<why>\S.*)$", re.IGNORECASE)
-DEFERRED = re.compile(rf"^deferred:\s*(?P<ref>{KEY})\s+until\s+\S", re.IGNORECASE)
+DEFERRED = re.compile(rf"^deferred:\s*(?P<ref>{KEY}|{GH_LINK}|{GH_SHORT})\s+until\s+\S", re.IGNORECASE)
 _BULLET_MARK = re.compile(r"^\s*[-*•]\s+")
 _MARKUP = re.compile(r"[*_`>]")
 _INLINE = re.compile(r"\*\*|`")  # bullets keep `_` (lcc_issues) but lose bold and code ticks
 
 FORMS = ("`Noted separately: nothing found.` / `Noted separately: nothing filed (<N> minor, below "
          "the bar: <a few words>).` / `Noted separately:` followed by bullet lines `- <KEY or "
-         "lcc_issues row> (<short name>) · <epic> · now | this week | someday · <why>` and "
+         "lcc_issues row, or a GitHub issue link> (<short name>) · <epic> · now | this week | someday · <why>` and "
          "`- Deferred: <KEY> until <trigger>`")
 
 
@@ -119,16 +125,16 @@ def parse_footer(reply: str, legacy_ok: bool) -> tuple[list[str] | None, str | N
         body = _INLINE.sub("", _BULLET_MARK.sub("", raw, count=1)).strip()
         d = DEFERRED.match(body)
         if d:
-            keys.append(d.group("ref").upper())
+            keys.append(norm_ref(d.group("ref")))
             continue
         if body.lower().startswith("deferred"):
-            return None, f"Deferred line `{body}` needs `Deferred: <KEY> until <trigger>`"
+            return None, f"Deferred line `{body}` needs `Deferred: <KEY or GitHub issue> until <trigger>`"
         b = BULLET.match(body)
         if not b:
-            return None, (f"bullet `{body}` needs `<KEY or lcc_issues row> (<short name>) · <epic> · "
+            return None, (f"bullet `{body}` needs `<KEY, lcc_issues row or GitHub issue link> (<short name>) · <epic> · "
                           "now | this week | someday · <why>`")
         if not b.group("ref").lower().startswith("lcc_issues"):
-            keys.append(b.group("ref").upper())
+            keys.append(norm_ref(b.group("ref")))
     return keys, None
 
 
@@ -147,13 +153,45 @@ def legacy_allowed(payload: dict, rows: list[dict], today: dt.date | None = None
     return is_stature(payload, rows) or (today or dt.date.today()) <= LEGACY_UNTIL
 
 
+def norm_ref(ref: str) -> str:
+    """One spelling per ticket: `LC-77` upper-cased; a GitHub issue as `<repo>#<n>` lower-cased (LC-2141)."""
+    m = GH_URL.search(ref)
+    if m:
+        return f"{m.group(1).lower()}#{m.group(2)}"
+    m = GH_SHORT_RE.match(ref.strip())
+    if m:
+        return f"{m.group(1).lower()}#{m.group(2)}"
+    return ref.upper()
+
+
+def _gh_refs(text: str) -> set[str]:
+    refs = {f"{r.lower()}#{n}" for r, n in GH_URL.findall(text)}
+    refs |= {f"{r.lower()}#{n}" for r, n in re.findall(r"repos/[\w.-]+/([\w.-]+)/issues/(\d+)", text)}
+    return refs
+
+
+def _is_github(name: str, inp: dict) -> bool:
+    n = name.lower()
+    return n.startswith("mcp__github") or (n == "bash" and "gh api" in str(inp.get("command") or ""))
+
+
 def touched_keys(rows: list[dict]) -> set[str]:
+    """Tickets a tool call this session created, read or wrote: Jira keys (Atlassian calls) and, since the move to
+    GitHub Issues (LC-2141), `<repo>#<n>` refs from GitHub MCP or `gh api` calls and their results. A GitHub result
+    that quotes a Jira key (a migrated issue's `Migrated from LC-77` line) touches that key too."""
     seen: set[str] = set()
     for name, inp, _ in tr.tool_uses(rows):
         if "atlassian" in name.lower():
             seen.update(re.findall(KEY, json.dumps(inp).upper()))  # `lc-77` touches LC-77
-    for name, text in tr.tool_results_text(rows):
+        elif _is_github(name, inp):
+            # No test on the halves: a ref missing one ("x#None", "none#5") can never equal a footer ref.
+            seen.add(f"{str(inp.get('repo')).lower()}#{inp.get('issue_number')}")
+            seen |= _gh_refs(json.dumps(inp))
+    for name, inp, text in tr.tool_calls_with_results(rows):
         if "atlassian" in name.lower() and "createjiraissue" in name.lower():
+            seen.update(re.findall(KEY, text.upper()))
+        elif _is_github(name, inp):
+            seen |= _gh_refs(text)
             seen.update(re.findall(KEY, text.upper()))
     return seen
 
@@ -226,9 +264,10 @@ def evaluate(payload: dict, today: dt.date | None = None) -> str | None:
                 f"which).{old}{why} Re-send the reply with the footer.")
     missing = [k for k in keys if k not in touched_keys(rows)]
     if missing:
-        return (f"[mod:reply-footer-check] The footer names {', '.join(missing)}, but no Jira "
-                "call this session created or touched it. File it (Purpose = Claude "
-                "Observations) or drop it from the footer, then re-send the reply.")
+        return (f"[mod:reply-footer-check] The footer names {', '.join(missing)}, but no Jira or GitHub "
+                "call this session created or touched it. File it (a bbm-work issue with one track: label and "
+                "source:claude-observation, or bbm-health-issues for breakage) or drop it from the footer, then "
+                "re-send the reply.")
     return None
 
 
@@ -333,6 +372,7 @@ def _selftest() -> int:
 
     CREATE = "mcp__Atlassian__createJiraIssue"
     COMMENT = "mcp__Atlassian__addCommentToJiraIssue"
+    GHC, GHR = "mcp__GitHub_Custom__add_issue_comment", "mcp__GitHub_Custom__issue_read"
     IN, OUT = dt.date(2026, 11, 20), dt.date(2026, 12, 15)
     cases = (
         ("ok\nNoted separately: Nothing", [], None, IN),
@@ -361,6 +401,25 @@ def _selftest() -> int:
         ("ok\nNoted separately:\n- Deferred: LC-88 until 2026-12-01", [(COMMENT, {"issueIdOrKey": "LC-88"},
                                                                       "ok")], None, OUT),
         ("ok\nNoted separately:", [], "no bullet", OUT),
+        # LC-2141: GitHub issue refs. A link or short ref touched by a GitHub call passes; an untouched one blocks.
+        ("ok\nNoted separately:\n- [health #42](https://github.com/brand-bridge-media/bbm-health-issues/issues/42) "
+         "(dispatcher alert) · LCH-749 · now · why",
+         [(GHC, {"owner": "brand-bridge-media", "repo": "bbm-health-issues", "issue_number": 42, "body": "x"}, "ok")],
+         None, OUT),
+        ("ok\nNoted separately:\n- [health #42](https://github.com/brand-bridge-media/bbm-health-issues/issues/42) "
+         "(dispatcher alert) · LCH-749 · now · why", [], "bbm-health-issues#42", OUT),
+        ("ok\nNoted separately:\n- bbm-work#2890 (footer) · tools-services · this week · misfires",
+         [("Bash", {"command": "gh api repos/brand-bridge-media/bbm-work/issues -f title=x"},
+           '{"html_url":"https://github.com/brand-bridge-media/bbm-work/issues/2890"}')], None, OUT),
+        ("ok\nNoted separately:\n- bbm-work#2890 (footer) · tools-services · this week · misfires",
+         [("Bash", {"command": "echo https://github.com/brand-bridge-media/bbm-work/issues/2890"},
+           "https://github.com/brand-bridge-media/bbm-work/issues/2890")], "bbm-work#2890", OUT),  # not a gh call
+        ("ok\nNoted separately:\n- Deferred: bbm-work#7 until 2027-01-05",
+         [(GHR, {"method": "get_comments", "owner": "brand-bridge-media", "repo": "bbm-work", "issue_number": 7}, "[]")],
+         None, OUT),
+        ("ok\nNoted separately:\n- LC-77 (fix) · LC-2141 · now · why",
+         [(GHR, {"method": "get", "owner": "brand-bridge-media", "repo": "bbm-work", "issue_number": 70},
+           "Migrated from LC-77")], None, OUT),  # an old key whose GitHub twin was read
     )
     for reply, jira, want, today in cases:
         p = transcript(reply, jira)
