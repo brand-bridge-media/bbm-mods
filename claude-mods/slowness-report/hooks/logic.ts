@@ -1,12 +1,17 @@
 // Why (LCH-600): ordinary changes (a 7-row data fix, a picture swap) were taking over an hour to reach
 // production, and every session re-discovered "it's the queue" from scratch. This mod puts a clock on every
-// PR a session opens, wakes the session when the clock passes its budget, and files the diagnosis as a child
-// of the LCH-600 epic so the incidents add up to evidence about WHICH stage eats the time.
+// PR a session opens, wakes the session when the clock passes its budget, and records the diagnosis as one
+// occurrence comment so the incidents add up to evidence about WHICH stage eats the time.
+// LC-2141 (2026-12-20, bbm-work #2889): Jira is read-only since 2026-12-13, so occurrences are GitHub issue comments.
 // Decisions live here (pure, tested); ./register.ts gathers facts through the session's MCP servers and acts.
 
 export const OWN = '[mod:slowness-report]'
-export const EPIC = 'LC-2484' // the LCH-600 epic, moved to LC on 2026-11-23 (LCH-794); the old key still redirects
-export const CLOUD_ID = '6a32dd03-81a6-42d8-a7c0-e2f3a045696d'
+// LC-2141: the occurrence log. LC-2484's GitHub twin (bbm-work #39) was retired as a track epic and LCH-618 / LCH-697
+// were never copied (closed in Jira), so no cause owner was open. One open ci-speed issue collects every occurrence;
+// the stage on each comment's first line keeps the per-cause count. A fix story the track opens takes over a stage
+// by being named in CAUSE_TICKETS or in the report's cause_ticket.
+export const LOG = 'brand-bridge-media/bbm-work#2893'
+const ORG = 'brand-bridge-media'
 
 const MIN = 60_000
 /** A small change should be live inside this. A target, not today's median (37 min green-to-merged on 2026-11-05). */
@@ -23,15 +28,16 @@ export const MAX_ERRORS = 5
 // LCH-720 (2026-11-17): LCH-603, LCH-614 and LCH-595 closed on 11-15/16 but kept receiving occurrences, so the stories
 // that now own those causes never saw their recurrence. Re-pointed at the open owners; routeOccurrence() below sends a
 // report to the epic whenever an owner turns out to be closed, so a stale entry can never hide an occurrence again.
+// LC-2141: every stage goes to the log until the ci-speed track names an open fix story for it.
 export const CAUSE_TICKETS = {
-  runner_queue: 'LCH-618',   // jobs waiting for a free check runner (capacity; was LCH-603, closed 2026-11-16)
-  train_wait: 'LCH-697',     // green, waiting for the merge queue (Trunk) to form or tick (was LCH-614, closed 2026-11-16)
-  train_recheck: 'LCH-697',  // the queue re-running checks or rejecting a batch member (was LCH-614)
-  reviewer: EPIC,            // AI reviewer slow, timed out or red (LCH-595 closed 2026-11-15; no open reviewer story)
-  failed_check: EPIC,        // a red check, eviction or retry round
-  deploy: EPIC,              // merged, waiting on the deploy
-  human: EPIC,               // waiting on a person
-  other: EPIC,
+  runner_queue: LOG,   // jobs waiting for a free check runner (was LCH-618, closed in Jira, never copied)
+  train_wait: LOG,     // green, waiting for the merge queue (Trunk) to form or tick (was LCH-697)
+  train_recheck: LOG,  // the queue re-running checks or rejecting a batch member (was LCH-697)
+  reviewer: LOG,       // AI reviewer slow, timed out or red
+  failed_check: LOG,   // a red check, eviction or retry round
+  deploy: LOG,         // merged, waiting on the deploy
+  human: LOG,          // waiting on a person
+  other: LOG,
 } as const
 export type Stage = keyof typeof CAUSE_TICKETS
 export const STAGES = Object.keys(CAUSE_TICKETS) as Stage[]
@@ -137,7 +143,7 @@ export type Report = {
   startedAt?: number
   waitedMinutes?: number
   stillWaiting?: boolean
-  /** An existing ticket that already owns this cause better than the default table (e.g. LC-2076 for data writes). */
+  /** An existing GitHub issue that owns this cause better than the default table, as `owner/repo#N` (LC-2141). */
   causeTicket?: string
   source: 'auto' | 'operator' | 'session'
 }
@@ -149,8 +155,9 @@ export function readReport(a: Record<string, unknown>, source: Report['source'])
   if (missing.length) return `${OWN} missing ${missing.join(', ')}. Every occurrence needs what was being changed, the stage, the cause, the evidence and the fix.`
   const stage = s('stage') as Stage
   if (!STAGES.includes(stage)) return `${OWN} stage must be one of ${STAGES.join(', ')}.`
-  const ticket = s('cause_ticket').toUpperCase()
-  if (ticket && !/^(LCH|LC|BBM|LCC)-\d+$/.test(ticket)) return `${OWN} cause_ticket must be an existing LCH/LC/BBM/LCC key, e.g. LCH-614.`
+  const ref = s('cause_ticket') ? issueRef(s('cause_ticket')) : undefined
+  if (s('cause_ticket') && !ref) return `${OWN} cause_ticket must be an existing GitHub issue, e.g. brand-bridge-media/bbm-work#2893 or WORK-2893 (Jira keys are read-only since 2026-12-13).`
+  const ticket = ref ? refKey(ref) : ''
   const started = s('started_at') ? Date.parse(s('started_at')) : NaN
   const waited = Number(a.waited_minutes)
   return {
@@ -190,27 +197,49 @@ export function causeTicketFor(r: Report): string {
 export type Route = { ticket: string; note?: string }
 
 /**
- * LCH-720: where the occurrence is actually written, given the owner's Jira status category ('new', 'indeterminate',
- * 'done'; undefined = could not read it). A closed owner sends it to the epic with a note naming the closed ticket, so
- * the occurrence stays where someone reads it and the stale table entry is visible. An unreadable status keeps the
- * owner (fail open: a Jira hiccup must not move every report) and says the status was NOT CHECKED.
+ * LCH-720: where the occurrence is actually written, given the owner issue's state ('open' / 'closed'; undefined =
+ * could not read it). A closed owner sends it to the log with a note naming the closed issue, so the occurrence stays
+ * where someone reads it and the stale table entry is visible. An unreadable state keeps the owner (fail open: a
+ * GitHub hiccup must not move every report) and says the state was NOT CHECKED.
  */
-export function routeOccurrence(owner: string, statusCategory: string | undefined): Route {
-  if (owner === EPIC) return { ticket: EPIC }
-  if (statusCategory === undefined) return { ticket: owner, note: `owner status NOT CHECKED (Jira status unreadable)` }
-  if (statusCategory.toLowerCase() === 'done') {
-    return { ticket: EPIC, note: `cause owner ${owner} is closed, so this was recorded on ${EPIC} instead; point CAUSE_TICKETS (claude-mods/slowness-report/hooks/logic.ts) or cause_ticket at an open story (LCH-720)` }
+export function routeOccurrence(owner: string, state: string | undefined): Route {
+  if (owner === LOG) return { ticket: LOG }
+  if (state === undefined) return { ticket: owner, note: `owner state NOT CHECKED (GitHub issue unreadable)` }
+  if (state.toLowerCase() === 'closed') {
+    return { ticket: LOG, note: `cause owner ${owner} is closed, so this was recorded on ${LOG} instead; point CAUSE_TICKETS (claude-mods/slowness-report/hooks/logic.ts) or cause_ticket at an open issue (LCH-720)` }
   }
   return { ticket: owner }
 }
 
-/** Jira getJiraIssue text -> the status category key, or undefined when it cannot be read. */
-export function statusCategoryFrom(text: string | undefined): string | undefined {
+/** GitHub MCP issue_read `get` text -> 'open' / 'closed', or undefined when it cannot be read. */
+export function issueStateFrom(text: string | undefined): string | undefined {
   const v = text === undefined ? undefined : json(text) as any
-  const issue = v?.issues?.nodes?.[0] ?? v
-  const key = issue?.fields?.status?.statusCategory?.key
-  return typeof key === 'string' && key ? key : undefined
+  const state = typeof v?.state === 'string' ? v.state.toLowerCase() : ''
+  return state === 'open' || state === 'closed' ? state : undefined
 }
+
+export type IssueRef = { owner: string; repo: string; number: number }
+
+// LC-2141: the stand-in keys the Jira-to-GitHub copy uses for issues born in GitHub.
+const STAND_IN: Record<string, string> = { WORK: 'bbm-work', HEALTH: 'bbm-health-issues', CONTENT: 'bbm-content' }
+
+/**
+ * A cause owner -> the GitHub issue it names. Accepts `owner/repo#N`, `repo#N` (in the org), an issue URL, or a
+ * stand-in key (WORK-n, HEALTH-n, CONTENT-n). A Jira key (LC-2076) is not an address: Jira is read-only.
+ */
+export function issueRef(ref: string): IssueRef | undefined {
+  const t = ref.trim()
+  const url = /^https?:\/\/(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)(?:[/?#].*)?$/.exec(t)
+  if (url) return { owner: url[1]!, repo: url[2]!, number: Number(url[3]) }
+  const full = /^(?:([\w.-]+)\/)?([\w.-]+)#(\d+)$/.exec(t)
+  if (full) return { owner: full[1] ?? ORG, repo: full[2]!, number: Number(full[3]) }
+  const key = /^(WORK|HEALTH|CONTENT)-(\d+)$/i.exec(t)
+  if (key) return { owner: ORG, repo: STAND_IN[key[1]!.toUpperCase()]!, number: Number(key[2]) }
+  return undefined
+}
+
+export const refKey = (r: IssueRef) => `${r.owner}/${r.repo}#${r.number}`
+export const issueUrl = (r: IssueRef) => `https://github.com/${r.owner}/${r.repo}/issues/${r.number}`
 
 /** One occurrence, as one comment. Its first line is fixed-format so occurrences can be counted and grepped. */
 export function occurrenceBody(r: Report, t: ReturnType<typeof timing>, now: number, routeNote?: string): string {
@@ -225,7 +254,7 @@ export function occurrenceBody(r: Report, t: ReturnType<typeof timing>, now: num
     `- Fix / note: ${r.fix}`,
     ...(routeNote ? [`- Routing: ${routeNote}`] : []),
     '',
-    `Recorded by the slowness-report mod (epic ${EPIC}). One comment per occurrence; the count of these comments is this cause's recurrence.`,
+    `Recorded by the slowness-report mod (log ${LOG}). One comment per occurrence; the count of these comments is this cause's recurrence.`,
   ].join('\n')
 }
 

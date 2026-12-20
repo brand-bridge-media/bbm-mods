@@ -3,21 +3,21 @@ import type { Register } from 'claude-code'
 
 import type { Clock } from '../types'
 import {
-  CAUSE_TICKETS, CLOUD_ID, EPIC, OWN, POLL_MS, STAGES, causeTicketFor, clockKey, decide,
+  CAUSE_TICKETS, LOG, OWN, POLL_MS, STAGES, causeTicketFor, clockKey, decide, issueRef, issueStateFrom, issueUrl,
   normalisePr, occurrenceBody, operatorAsk, parseCheckRuns, parsePr, prNumberFrom, readReport, routeOccurrence,
-  statusCategoryFrom, timing,
+  timing,
 } from './logic'
 import type { Observation, Report } from './logic'
 
-// Why (LCH-600): see ./logic.ts. This file starts clocks on PRs, polls them, wakes the session, and writes Jira.
+// Why (LCH-600): see ./logic.ts. This file starts clocks on PRs, polls them, wakes the session, and writes the
+// occurrence as a GitHub issue comment (LC-2141: Jira is read-only since 2026-12-13).
 
 const clocks = atom({ plugin: 'slowness-report', key: 'clocks' } as const, [] as Clock[])
 // Set by /slow; the next report is recorded as the operator's.
 const operatorAsked = atom({ plugin: 'slowness-report', key: 'operatorAsked' } as const, false)
 
-// LC-2118: the v2 Atlassian server. The v1 server ('Atlassian', /v1/mcp) is removed 2027-03-01; v2 names the
-// comment write addOrEditJiraIssueComment (no commentId = add) and returns getJiraIssue as issues.nodes[0].
-const JIRA = 'Atlassian_MCP'
+// The GitHub connector is named differently across sessions (same list as ci-preflight); try each in order.
+const GITHUB_SERVERS = ['github', 'GitHub_Custom']
 const pendingWakes: string[] = []
 let ticking = false
 let busy = false
@@ -30,7 +30,7 @@ async function mcp($: any, server: string, tool: string, args: Record<string, un
   return (await mcpCall($, server, tool, args)).text
 }
 
-// Why (LCH-600): the first live wake (#2897, 2026-11-05) got "Jira did not take the occurrence" with no reason,
+// Why (LCH-600): the first live wake (#2897, 2026-11-05) got "did not take the occurrence" with no reason,
 // so nobody could tell a guard denial from a wrong server name. The error text now travels with the fallback.
 async function mcpCall($: any, server: string, tool: string, args: Record<string, unknown>): Promise<{ text?: string, error?: string }> {
   try {
@@ -98,21 +98,39 @@ async function file($: any, r: Report): Promise<string> {
   if (clock?.reportedTo) {
     return `${OWN} ${key} is already recorded as one occurrence on ${clock.reportedTo}; one PR is one occurrence, so nothing was added.`
   }
-  // LCH-720: read the owner's status first; a closed owner sends the occurrence to the epic, with a note.
+  // LCH-720: read the owner's state first; a closed owner sends the occurrence to the log, with a note.
+  // The write tries the server that answered the read first, then the others: a server that errored did not post,
+  // so falling through cannot double a comment, and one flaky connector cannot lose the occurrence.
   const owner = causeTicketFor(report)
-  const status = owner === EPIC ? undefined : statusCategoryFrom((await mcpCall($, JIRA, 'getJiraIssue',
-    { cloudId: CLOUD_ID, issueIdOrKey: owner, fields: ['status'] })).text)
-  const route = routeOccurrence(owner, status)
+  const servers = clock?.server ? [clock.server, ...GITHUB_SERVERS.filter(s => s !== clock.server)] : GITHUB_SERVERS
+  let state: string | undefined
+  let via: string | undefined
+  if (owner !== LOG) {
+    const o = issueRef(owner)
+    for (const server of o ? servers : []) {
+      const r = await mcpCall($, server, 'issue_read', { method: 'get', owner: o!.owner, repo: o!.repo, issue_number: o!.number })
+      if (r.text === undefined) continue
+      state = issueStateFrom(r.text)
+      via = server
+      break
+    }
+  }
+  const route = routeOccurrence(owner, state)
   const ticket = route.ticket
+  const target = issueRef(ticket)!
   const body = occurrenceBody(report, t, now, route.note)
-  const sent = await mcpCall($, JIRA, 'addOrEditJiraIssueComment', { cloudId: CLOUD_ID, issueIdOrKey: ticket, commentBody: body, contentFormat: 'markdown' })
+  let sent: { text?: string, error?: string } = { error: 'no GitHub connector answered' }
+  for (const server of via ? [via, ...servers.filter(s => s !== via)] : servers) {
+    sent = await mcpCall($, server, 'add_issue_comment', { owner: target.owner, repo: target.repo, issue_number: target.number, body })
+    if (sent.text !== undefined) break
+  }
   if (sent.text === undefined) {
-    return `${OWN} Jira did not take the occurrence (${JIRA}.addOrEditJiraIssueComment said: ${sent.error ?? 'nothing'}). ` +
-      `Read ${ticket}'s newest comment, then add this as a comment on ${ticket} ` +
-      `with addOrEditJiraIssueComment (no commentId; cloudId ${CLOUD_ID}; never create a ticket for it):\n${body}`
+    return `${OWN} GitHub did not take the occurrence (add_issue_comment said: ${sent.error ?? 'nothing'}). ` +
+      `Add this as ONE comment on ${issueUrl(target)} yourself (add_issue_comment, or gh api -X POST ` +
+      `repos/${target.owner}/${target.repo}/issues/${target.number}/comments; never open an issue for it):\n${body}`
   }
   if (clock) await update($, clocks, l => l.map(c => (clockKey(c) === clockKey(clock) ? { ...c, reportedTo: ticket } : c)))
-  return `${OWN} recorded one occurrence on ${ticket} (https://b-b-m.atlassian.net/browse/${ticket}), the ticket that owns "${report.stage}". ` +
+  return `${OWN} recorded one occurrence on ${ticket} (${issueUrl(target)}), the issue that owns "${report.stage}". ` +
     'Tell the operator in one plain sentence what is stuck, why, and that it was recorded there.'
 }
 
@@ -122,7 +140,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'report',
       description:
-        `Record ONE slowness occurrence as a comment on the ticket that owns its cause (${Object.entries(CAUSE_TICKETS).map(([k, v]) => `${k}=${v}`).join(', ')}); never creates a ticket. ` +
+        `Record ONE slowness occurrence as a comment on the GitHub issue that owns its cause (${[...new Set(Object.values(CAUSE_TICKETS))].join(', ')} unless cause_ticket names another); never creates an issue. ` +
         'Call it when this mod wakes you, when the operator runs /slow, or whenever a change of yours is taking far longer than it should. ' +
         'Measure first: stage and evidence come from check runs, merge-train status and workflow runs, not from memory.',
       inputSchema: {
@@ -133,7 +151,7 @@ export const register: Register = on => {
           cause: { type: 'string', description: 'Why, in one or two sentences.' },
           evidence: { type: 'string', description: 'Run ids, check names, queued/started times, minutes per stage.' },
           fix: { type: 'string', description: 'What would stop it recurring (and any ticket that already owns that fix).' },
-          cause_ticket: { type: 'string', description: 'Optional: an existing ticket that owns this cause better than the default for the stage (e.g. LC-2076).' },
+          cause_ticket: { type: 'string', description: 'Optional: an existing GitHub issue that owns this cause better than the default, as owner/repo#N or WORK-n (e.g. brand-bridge-media/bbm-work#418).' },
           pr: { type: 'string', description: 'owner/repo#N (or a PR URL) if a PR is involved; links the report to the mod\'s measured clock.' },
           started_at: { type: 'string', description: 'ISO time the change started, when no PR clock ran.' },
           waited_minutes: { type: 'number' },
@@ -142,7 +160,7 @@ export const register: Register = on => {
         required: ['subject', 'stage', 'cause', 'evidence', 'fix'],
       },
     })
-    await $.command.register({ name: 'slow', description: `Something is taking too long: diagnose it and record the cause under ${EPIC}`, argumentHint: '[what is stuck]' })
+    await $.command.register({ name: 'slow', description: `Something is taking too long: diagnose it and record the cause on ${LOG}`, argumentHint: '[what is stuck]' })
     return started
   }).catch(($, e, next) => next(e))
 
@@ -156,14 +174,14 @@ export const register: Register = on => {
     const out = await file($, woke && !fromOperator ? { ...r, source: 'auto' } : r)
     if (fromOperator) await update($, operatorAsked, () => false)
     return { result: out }
-  }).catch(() => ({ result: `${OWN} could not record the occurrence; add it yourself as a comment on the cause ticket (never a new ticket).` }))
+  }).catch(() => ({ result: `${OWN} could not record the occurrence; add it yourself as one comment on ${LOG} (never a new issue).` }))
 
   on('command.run', { command: 'slow' }, async ($, e) => {
     await update($, operatorAsked, () => true)
     const ask = operatorAsk(e.args)
     pendingWakes.push(ask)
     flush($)
-    return { text: `${OWN} diagnosing what is slow; the cause will be recorded on its ticket under ${EPIC}.` }
+    return { text: `${OWN} diagnosing what is slow; the cause will be recorded on ${LOG} or the issue that owns it.` }
   })
 
   // Clocks start where a change enters the pipeline: a new PR, or auto-merge armed on one.

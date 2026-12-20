@@ -1,8 +1,9 @@
 import { test, expect } from 'claude-code/testing'
 
 import {
-  BUDGET_MS, CAUSE_TICKETS, EPIC, OWN, STAGES, WAKE_AT_MS, causeTicketFor, decide, normalisePr, occurrenceBody, operatorAsk,
-  parseCheckRuns, parsePr, prNumberFrom, readReport, routeOccurrence, statusCategoryFrom, summariseRuns, timing,
+  BUDGET_MS, CAUSE_TICKETS, LOG, OWN, STAGES, WAKE_AT_MS, causeTicketFor, decide, issueRef, issueStateFrom, issueUrl,
+  normalisePr, occurrenceBody, operatorAsk, parseCheckRuns, parsePr, prNumberFrom, readReport, routeOccurrence,
+  summariseRuns, timing,
 } from '../hooks/logic'
 
 const MIN = 60_000
@@ -60,7 +61,7 @@ test('GitHub replies are read; unreadable ones are not mistaken for facts', () =
 
 test('a report needs every field and a known stage', () => {
   const ok = { subject: 'record 7 picks', stage: 'runner_queue', cause: 'c', evidence: 'e', fix: 'f' }
-  expect(readReport({ ...ok, cause_ticket: 'lc-2076' }, 'session')).toMatchObject({ causeTicket: 'LC-2076' })
+  expect(readReport({ ...ok, cause_ticket: 'work-2076' }, 'session')).toMatchObject({ causeTicket: 'brand-bridge-media/bbm-work#2076' })
   expect(readReport({ ...ok, cause_ticket: 'JIRA-1' }, 'session')).toContain('cause_ticket must be')
   expect(readReport({ ...ok, cause: ' ' }, 'session')).toContain('missing cause')
   expect(readReport({ ...ok, stage: 'vibes' }, 'session')).toContain('stage must be one of')
@@ -79,24 +80,35 @@ test('PR references of every shape resolve to one key', () => {
   expect(normalisePr(undefined)).toBeUndefined()
 })
 
-test('every stage maps to a cause ticket; the measured clock beats the reported numbers', () => {
-  for (const st of STAGES) expect(CAUSE_TICKETS[st]).toMatch(/^(LCH|LC)-\d+$/)
-  // LCH-720: the open owners since LCH-603, LCH-614 and LCH-595 closed (2026-11-15/16).
-  expect(CAUSE_TICKETS.runner_queue).toBe('LCH-618')
-  expect(CAUSE_TICKETS.train_wait).toBe('LCH-697')
-  expect(CAUSE_TICKETS.train_recheck).toBe('LCH-697')
-  expect(CAUSE_TICKETS.reviewer).toBe(EPIC)
-  for (const closed of ['LCH-603', 'LCH-614', 'LCH-595']) expect(Object.values(CAUSE_TICKETS)).not.toContain(closed)
-  expect(CAUSE_TICKETS.other).toBe(EPIC)
+test('LC-2141: every stage maps to an open GitHub issue; no Jira key is left; the measured clock beats the reported numbers', () => {
+  for (const st of STAGES) expect(issueRef(CAUSE_TICKETS[st])).toBeDefined()
+  expect(LOG).toBe('brand-bridge-media/bbm-work#2893')
+  for (const v of Object.values(CAUSE_TICKETS)) expect(/^(LCH|LC|BBM|LCC)-\d+$/.test(v)).toBe(false)
   const r = readReport({ subject: 'record 7 picks', stage: 'runner_queue', cause: 'queue', evidence: 'ev', fix: 'fx', waited_minutes: 5 }, 'auto') as any
-  expect(causeTicketFor(r)).toBe('LCH-618')
-  expect(causeTicketFor({ ...r, causeTicket: 'LC-2076' })).toBe('LC-2076')
+  expect(causeTicketFor(r)).toBe(LOG)
+  expect(causeTicketFor({ ...r, causeTicket: 'brand-bridge-media/bbm-work#418' })).toBe('brand-bridge-media/bbm-work#418')
   const now = T0 + 76 * MIN
   expect(timing(r, C, now)).toEqual({ startedAt: T0, waited: 76, measured: true })
   expect(timing(r, undefined, now)).toEqual({ waited: 5, measured: false })
   const body = occurrenceBody({ ...r, pr: 'brand-bridge-media/bbm-infrastructure#2866' }, timing(r, C, now), now)
   expect(body.split('\n')[0]).toBe('SLOWNESS OCCURRENCE 2026-11-05T16:35Z | stage runner_queue | waited 76 min (budget 30) | brand-bridge-media/bbm-infrastructure#2866 | auto: PR passed its time budget')
-  for (const line of ['- Change: record 7 picks', '- Cause: queue', '- Evidence: ev', '- Fix / note: fx']) expect(body).toContain(line)
+  for (const line of ['- Change: record 7 picks', '- Cause: queue', '- Evidence: ev', '- Fix / note: fx', `log ${LOG}`]) expect(body).toContain(line)
+})
+
+test('LC-2141: cause_ticket takes a GitHub issue in any common spelling and refuses a Jira key', () => {
+  const base = { subject: 's', stage: 'train_wait', cause: 'c', evidence: 'e', fix: 'f' }
+  const ok = (v: string) => (readReport({ ...base, cause_ticket: v }, 'session') as any).causeTicket
+  expect(ok('brand-bridge-media/bbm-work#418')).toBe('brand-bridge-media/bbm-work#418')
+  expect(ok('bbm-health-issues#12')).toBe('brand-bridge-media/bbm-health-issues#12')
+  expect(ok('WORK-418')).toBe('brand-bridge-media/bbm-work#418')
+  expect(ok('health-7')).toBe('brand-bridge-media/bbm-health-issues#7')
+  expect(ok('https://github.com/brand-bridge-media/bbm-work/issues/9')).toBe('brand-bridge-media/bbm-work#9')
+  for (const bad of ['LC-2076', 'LCH-697', '#418', 'nonsense', 'https://evil.example/github.com/a/b/issues/1', 'https://notgithub.com/a/b/issues/1']) {
+    const out = readReport({ ...base, cause_ticket: bad }, 'session')
+    expect(typeof out).toBe('string')
+    expect(String(out)).toContain('GitHub issue')
+  }
+  expect(issueUrl(issueRef(LOG)!)).toBe('https://github.com/brand-bridge-media/bbm-work/issues/2893')
 })
 
 test('/slow quotes the operator and never asks for a new ticket', () => {
@@ -105,45 +117,88 @@ test('/slow quotes the operator and never asks for a new ticket', () => {
   expect(operatorAsk('x')).toContain('never a new ticket')
 })
 
-test('LCH-720: a closed cause owner sends the occurrence to the epic, with a note; open or unreadable keeps the owner', () => {
-  expect(routeOccurrence('LCH-618', 'indeterminate')).toEqual({ ticket: 'LCH-618' })
-  expect(routeOccurrence('LCH-618', 'new')).toEqual({ ticket: 'LCH-618' })
-  const closed = routeOccurrence('LCH-603', 'done')
-  expect(closed.ticket).toBe(EPIC)
-  expect(closed.note).toContain('cause owner LCH-603 is closed')
+test('LCH-720: a closed cause owner sends the occurrence to the log, with a note; open or unreadable keeps the owner', () => {
+  const own = 'brand-bridge-media/bbm-work#418'
+  expect(routeOccurrence(own, 'open')).toEqual({ ticket: own })
+  const closed = routeOccurrence(own, 'closed')
+  expect(closed.ticket).toBe(LOG)
+  expect(closed.note).toContain(`cause owner ${own} is closed`)
   expect(closed.note).toContain('CAUSE_TICKETS')
-  expect(routeOccurrence('LC-2076', 'DONE').ticket).toBe(EPIC)
-  const unread = routeOccurrence('LCH-618', undefined)
-  expect(unread.ticket).toBe('LCH-618')
+  expect(routeOccurrence(own, 'CLOSED').ticket).toBe(LOG)
+  const unread = routeOccurrence(own, undefined)
+  expect(unread.ticket).toBe(own)
   expect(unread.note).toContain('NOT CHECKED')
-  expect(routeOccurrence(EPIC, undefined)).toEqual({ ticket: EPIC })
-  // The real getJiraIssue reply shape (issues.nodes[0]) and a bare issue both read; junk does not.
-  const done = { fields: { status: { statusCategory: { key: 'done' } } } }
-  expect(statusCategoryFrom(JSON.stringify({ issues: { nodes: [done] } }))).toBe('done')
-  expect(statusCategoryFrom(JSON.stringify(done))).toBe('done')
-  expect(statusCategoryFrom('not json')).toBeUndefined()
-  expect(statusCategoryFrom(undefined)).toBeUndefined()
-  expect(statusCategoryFrom('{"fields":{"status":{}}}')).toBeUndefined()
-  // The note travels in the comment; without one the body is unchanged.
+  expect(routeOccurrence(LOG, undefined)).toEqual({ ticket: LOG })
+  expect(issueStateFrom('{"number":418,"state":"closed"}')).toBe('closed')
+  expect(issueStateFrom('{"state":"OPEN"}')).toBe('open')
+  expect(issueStateFrom('{"state":"merged"}')).toBeUndefined()
+  expect(issueStateFrom('not json')).toBeUndefined()
+  expect(issueStateFrom(undefined)).toBeUndefined()
   const r = readReport({ subject: 's', stage: 'runner_queue', cause: 'c', evidence: 'e', fix: 'f' }, 'session') as any
   const now = T0 + 40 * MIN
-  expect(occurrenceBody(r, timing(r, C, now), now, closed.note)).toContain('- Routing: cause owner LCH-603 is closed')
+  expect(occurrenceBody(r, timing(r, C, now), now, closed.note)).toContain(`- Routing: cause owner ${own} is closed`)
   expect(occurrenceBody(r, timing(r, C, now), now)).not.toContain('Routing')
 })
 
-// LC-2118: the occurrence is written through the v2 Atlassian server (the v1 one is removed 2027-03-01).
-test('the report writes its comment through the v2 server with addOrEditJiraIssueComment and no commentId', async ($: any, on: any) => {
+// LC-2141: the occurrence is one GitHub issue comment; Jira is never called.
+test('the report writes ONE add_issue_comment on the log and never calls Jira', async ($: any, on: any) => {
   const calls: { server: string, tool: string, args: any }[] = []
   on('clock.now', () => ({ value: T0 }) as any)
   on('mcp.call', (_$: any, e: any) => {
     calls.push({ server: e.server, tool: e.tool, args: e.args })
-    return { value: { isError: false, content: [{ type: 'text', text: '{"issues":{"nodes":[{"fields":{"status":{"statusCategory":{"key":"indeterminate"}}}}]}}' }] } } as any
+    return { value: { isError: false, content: [{ type: 'text', text: '{"id":1}' }] } } as any
   })
   const r: any = await $.tool.call({ tool: 'mcp__slowness-report__report', subject: 's', stage: 'runner_queue', cause: 'c', evidence: 'e', fix: 'f' })
-  expect(String(r.result ?? r.text)).toContain('recorded one occurrence')
-  const write = calls.find(c => /Comment/.test(c.tool))!
-  expect(write.server).toBe('Atlassian_MCP')
-  expect(write.tool).toBe('addOrEditJiraIssueComment')
-  expect(write.args.commentId).toBeUndefined()
-  expect(calls.every(c => c.server === 'Atlassian_MCP')).toBe(true)
+  expect(String(r.result ?? r.text)).toContain('recorded one occurrence on brand-bridge-media/bbm-work#2893')
+  const writes = calls.filter(c => c.tool === 'add_issue_comment')
+  expect(writes.length).toBe(1)
+  expect(writes[0]!.args).toEqual(expect.objectContaining({ owner: 'brand-bridge-media', repo: 'bbm-work', issue_number: 2893 }))
+  expect(String(writes[0]!.args.body).startsWith('SLOWNESS OCCURRENCE ')).toBe(true)
+  expect(calls.some(c => /Atlassian|Jira/i.test(c.server + c.tool))).toBe(false)
+})
+
+test('a closed cause_ticket owner is read first and the comment lands on the log through the same connector', async ($: any, on: any) => {
+  const calls: { server: string, tool: string, args: any }[] = []
+  on('clock.now', () => ({ value: T0 }) as any)
+  on('mcp.call', (_$: any, e: any) => {
+    calls.push({ server: e.server, tool: e.tool, args: e.args })
+    if (e.server === 'github') return { value: { isError: true, content: [{ type: 'text', text: 'no such server' }] } } as any
+    const text = e.tool === 'issue_read' ? '{"state":"closed"}' : '{"id":2}'
+    return { value: { isError: false, content: [{ type: 'text', text }] } } as any
+  })
+  const r: any = await $.tool.call({ tool: 'mcp__slowness-report__report', subject: 's', stage: 'deploy', cause: 'c', evidence: 'e', fix: 'f', cause_ticket: 'WORK-418' })
+  expect(String(r.result ?? r.text)).toContain('bbm-work#2893')
+  const read = calls.find(c => c.tool === 'issue_read' && c.server === 'GitHub_Custom')!
+  expect(read.args).toEqual(expect.objectContaining({ repo: 'bbm-work', issue_number: 418 }))
+  const writes = calls.filter(c => c.tool === 'add_issue_comment')
+  expect(writes.length).toBe(1)
+  expect(writes[0]!.server).toBe('GitHub_Custom')
+  expect(writes[0]!.args.issue_number).toBe(2893)
+  expect(String(writes[0]!.args.body)).toContain('- Routing: cause owner brand-bridge-media/bbm-work#418 is closed')
+})
+
+test('when no connector takes the comment, the session gets the full body and the gh fallback, never a new issue', async ($: any, on: any) => {
+  on('clock.now', () => ({ value: T0 }) as any)
+  on('mcp.call', () => ({ value: { isError: true, content: [{ type: 'text', text: 'denied' }] } }) as any)
+  const r: any = await $.tool.call({ tool: 'mcp__slowness-report__report', subject: 's', stage: 'other', cause: 'c', evidence: 'e', fix: 'f' })
+  const out = String(r.result ?? r.text)
+  expect(out).toContain('GitHub did not take the occurrence')
+  expect(out).toContain('denied')
+  expect(out).toContain('repos/brand-bridge-media/bbm-work/issues/2893/comments')
+  expect(out).toContain('SLOWNESS OCCURRENCE ')
+})
+
+test('a write that fails on the connector that answered the read falls through to the other one, once', async ($: any, on: any) => {
+  const calls: { server: string, tool: string }[] = []
+  on('clock.now', () => ({ value: T0 }) as any)
+  on('mcp.call', (_$: any, e: any) => {
+    calls.push({ server: e.server, tool: e.tool })
+    if (e.tool === 'issue_read') return { value: { isError: false, content: [{ type: 'text', text: '{"state":"open"}' }] } } as any
+    if (e.server === 'github') return { value: { isError: true, content: [{ type: 'text', text: 'rate limited' }] } } as any
+    return { value: { isError: false, content: [{ type: 'text', text: '{"id":3}' }] } } as any
+  })
+  const r: any = await $.tool.call({ tool: 'mcp__slowness-report__report', subject: 's', stage: 'deploy', cause: 'c', evidence: 'e', fix: 'f', cause_ticket: 'WORK-418' })
+  expect(String(r.result ?? r.text)).toContain('recorded one occurrence on brand-bridge-media/bbm-work#418')
+  const writes = calls.filter(c => c.tool === 'add_issue_comment').map(c => c.server)
+  expect(writes).toEqual(['github', 'GitHub_Custom'])
 })
