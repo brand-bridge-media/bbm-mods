@@ -21,8 +21,10 @@ project channel, from ./tracks.json) AND carries a relay cue: the other track ne
 asks for your answer, "<track>'s decision", "decision for <track>", "on behalf of <track>",
 "<track> recommends". Mentioning another track is fine on its own ("should I wait for Catalog
 & Prices or ship now?" is this track's own call). Never flagged: a `Waiting on <track>` line,
-a hand-off note (HANDOFF / "Paste there"), and anything when the check cannot tell which
-track this session is and no relay cue is present.
+and anything when the check cannot tell which track this session is and no relay cue is
+present. Hand-off notes (HANDOFF / "Paste there") are no longer excused (operator decision
+2026-12-20): a cross-track ask goes on the request board, so a note that relays another
+track's decision is judged like any other ask.
 
 OWN TRACK. Read from the session-context block at the top of the session's transcript
 (`Project: "LC-2141: Tools & Services" (id: `chan_...`)`): the channel id maps to a track.
@@ -158,17 +160,10 @@ def ask_sentences(text: str, card: bool) -> list[str]:
     return out
 
 
-def handoff(sentence: str) -> bool:
-    # Only the hand-off note's own markers: a bare "paste" would excuse "paste A or B" (review finding, PR #5348).
-    return bool(re.search(r"\bHANDOFF\b|\bPaste there\b", sentence, re.I))
-
-
 def find(text: str, own: dict | None, all_tracks: list[dict], card: bool = False) -> tuple[str, str] | None:
     """(other track name, offending sentence) for the first relayed ask, else None."""
     others = [t for t in all_tracks if not own or t.get("track") != own.get("track")]
     for s in ask_sentences(text, card):
-        if handoff(s):
-            continue
         # A quoted phrase is reported, not asked: "my test line \"X needs your yes\" got the note" (live false
         # positive 2026-12-09). A relay keeps its cue outside the quotes, so it is still caught.
         bare = re.sub(r'"[^"\n]*"|“[^”\n]*”', '""', s)
@@ -351,6 +346,9 @@ def _selftest() -> int:
         ('NEEDS YOU: Catalog & Prices needs your yes: "keep the cap or raise it?"', ts),
         ("NEEDS YOU: relayed from Catalog & Prices, pick a cap.", ts),
         ("NEEDS YOU: forwarded Catalog & Prices ask: pick A or B.", ts),
+        # Hand-off notes are retired (2026-12-20): a relay inside one is a relay.
+        ("handoff → Catalog & Prices needs your decision on the cap.", ts),
+        ("HANDOFF → Catalog & Prices\nPaste there: Catalog & Prices needs your decision on the cap.", ts),
     ]
     for text, own in bad:
         ck(find(text, own, T) is not None, f"flags a relayed decision: {text[:50]}")
@@ -362,9 +360,7 @@ def _selftest() -> int:
         ("> **NEEDS YOU:** approve [PR #5300](https://github.com/x) (T2) so the mod ships.", ts),
         ("Waiting on Catalog & Prices: the Cozey price batch.", ts),
         ("Should I wait for Catalog & Prices to finish, or ship the mod now? I recommend shipping now.", ts),
-        ("HANDOFF → Catalog & Prices\nTicket: LC-2771\nPaste there: \"Pick up LC-2771: Catalog & Prices needs your decision on the cap.\"", ts),
         ("Waiting on SEO's decision on the keyword plan.", ts),
-        ("handoff → Catalog & Prices needs your decision on the cap.", ts),
         ('Done. My test line "Catalog & Prices needs your yes on the test cap" got the note.', ts),
         ("Done. My test line “Catalog & Prices needs your yes” got the note.", ts),
         ("Catalog & Prices asks the board for prices every hour.", ts),  # not an ask: no decision word
