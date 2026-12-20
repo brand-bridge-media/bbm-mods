@@ -48,6 +48,10 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import transcript_reader as tr  # noqa: E402
+import guard_log as gl  # noqa: E402
+
+# Where a decision is shipped centrally (bbm-work #2873); the selftest swaps in a recorder.
+SHIP = gl.send
 
 TAG = "[mod:decision-owner-check]"
 REPLY_TOOLS = {
@@ -291,13 +295,20 @@ def evaluate(payload: dict) -> dict | None:
     entry = {"at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"), "mode": mode,
              "own": (own or {}).get("track"), "other": other, "sentence": sentence[:300], "digest": digest}
     msg = message(other, sentence, mode, review_by)
+    tool = str(payload.get("tool_name") or "Stop")
+
+    def ship(verdict: str) -> None:
+        SHIP(gl.row("decision-owner-check", verdict, mode, "relayed-decision", tool, entry["own"],
+                    f"{other}: {sentence}"))
     if mode == "enforce" and not _seen(digest):
         _log({**entry, "verdict": "refused"})
+        ship("block" if stop else "deny")
         if stop:
             return {"decision": "block", "reason": msg}
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                        "permissionDecisionReason": msg}}
     _log({**entry, "verdict": "noted" if mode == "shadow" else "released"})
+    ship(("would-block" if stop else "would-deny") if mode == "shadow" else "note")
     if stop:
         return {"systemMessage": msg}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": msg}}
@@ -406,7 +417,10 @@ def _selftest() -> int:
     ck(find("NEEDS YOU: Tools & Services needs your yes.", None, T) is not None,
        "unknown own track: any track with a relay cue is flagged")
 
-    # --- evaluate: plumbing and modes
+    # --- evaluate: plumbing and modes (central rows go to a recorder, never the network)
+    global SHIP
+    real_ship, shipped = SHIP, []
+    SHIP = lambda a: shipped.append(a) or True  # noqa: E731
     with tempfile.TemporaryDirectory() as d:
         os.environ["HOME"] = d
         os.makedirs(os.path.join(d, ".claude"), exist_ok=True)
@@ -418,6 +432,13 @@ def _selftest() -> int:
         ck(note.get("additionalContext", "").startswith(TAG + " SHADOW"), "shadow note names the mod and mode")
         ck("Waiting on Catalog & Prices" in note.get("additionalContext", ""), "note gives the allowed wording")
         ck("2026-12-19" in note.get("additionalContext", ""), "shadow note carries the review date")
+        sr = shipped[-1] if shipped else {}
+        ck(len(shipped) == 1 and sr.get("p_verdict") == "would-deny" and sr.get("p_mode") == "shadow",
+           "shadow ships one would-deny row centrally")
+        ck(sr.get("p_project") == "tools-services" and sr.get("p_tool_name") == "mcp__hearthbot__post_message"
+           and sr.get("p_rule_id") == "relayed-decision" and sr.get("p_mod") == "decision-owner-check",
+           "the central row names the project, tool, rule and mod")
+        ck(str(sr.get("p_reason", "")).startswith("Catalog & Prices: "), "the central row's reason names the other track")
         long = message("SEO", "x" * 300, "enforce", "")
         ck("x" * 157 + "..." in long and "x" * 161 not in long, "a long sentence is cut at 160")
         ck(evaluate({**post, "tool_name": "mcp__hearthbot__edit_message"}) is not None, "edits are read too")
@@ -443,6 +464,7 @@ def _selftest() -> int:
                 {"type": "text", "text": "NEEDS YOU: SEO's decision on titles: pick A or B."}]}}) + "\n")
         sv = evaluate({"hook_event_name": "Stop", "stop_hook_active": False, "transcript_path": tp})
         ck(bool(sv) and "systemMessage" in sv and "decision" not in sv, "Stop in shadow: a message, never a block")
+        ck(shipped[-1].get("p_verdict") == "would-block", "a shadow terminal reply ships would-block")
         # LC-1974: only this mod's OWN callout in the turn passes the Stop, never stop_hook_active.
         ck(bool(evaluate({"hook_event_name": "Stop", "stop_hook_active": True, "transcript_path": tp})),
            "the bug: stop_hook_active=true with no own marker still checks")
@@ -502,10 +524,14 @@ def _selftest() -> int:
                "a shadow row quoting 'refused' does not release the first enforced try")
             first = evaluate(post)
             ck((first or {}).get("hookSpecificOutput", {}).get("permissionDecision") == "deny", "enforce refuses")
+            ck(shipped[-1].get("p_verdict") == "deny" and shipped[-1].get("p_mode") == "enforce", "a refusal ships deny")
             second = evaluate(post)
             ck("permissionDecision" not in (second or {}).get("hookSpecificOutput", {}), "enforce releases a retry")
+            ck(shipped[-1].get("p_verdict") == "note", "a released retry ships a note")
             sb = evaluate({"hook_event_name": "Stop", "stop_hook_active": False, "transcript_path": tp})
             ck((sb or {}).get("decision") == "block", "enforce blocks a terminal reply once")
+            ck(shipped[-1].get("p_verdict") == "block" and shipped[-1].get("p_tool_name") == "Stop",
+               "a blocked terminal reply ships block")
             _load = lambda n: {"mode": "off"} if n == "mode.json" else real(n)  # noqa: E731
             ck(evaluate(post) is None, "off does nothing")
         finally:
@@ -513,7 +539,7 @@ def _selftest() -> int:
         # The real entry point: stdin payload in, one JSON line out; junk in, nothing out.
         import subprocess
         run = lambda inp: subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], input=inp,  # noqa: E731
-                                         capture_output=True, text=True, timeout=20, env={**os.environ})
+                                         capture_output=True, text=True, timeout=20, env={**os.environ, "BBM_GUARD_LOG": "off"})
         r = run(json.dumps(post))
         ck(r.returncode == 0 and "additionalContext" in r.stdout, "main prints the note")
         r = run(json.dumps({**post, "tool_input": {"text": "all good"}}))
@@ -521,6 +547,7 @@ def _selftest() -> int:
         r = run("not json")
         ck(r.returncode == 1 and r.stdout == "", "main fails open on junk (no verdict, non-zero exit)")
 
+    SHIP = real_ship
     print(f"decision-owner-check selftest: {checks - fails}/{checks} checks passed")
     return 1 if fails else 0
 

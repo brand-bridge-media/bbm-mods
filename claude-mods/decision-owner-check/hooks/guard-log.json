@@ -1,0 +1,6 @@
+{
+  "_doc": "bbm-work #2873. Where guard mods log their deny / ask / block decisions (public.guard_events through rpc log_guard_event). The publishable key is public by design: it only reaches functions granted to anon, and log_guard_event writes one clamped row and refuses floods. Project threads reach this host through the org cloud environment 'BBM project threads'. Same values as infra/heartbeat-endpoint.json.",
+  "url": "https://tlcbwwgfqnasmiipgmmd.supabase.co",
+  "publishable_key": "sb_publishable_klolJwGaJDScyQOwjTifYw_GS2Y9MRR",
+  "rpc": "log_guard_event"
+}
