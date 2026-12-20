@@ -276,3 +276,39 @@ test('the plan post and the read of the answer are recorded for the check; other
   expect(JSON.stringify(rows)).toContain("ask_track('ci-speed'")
   expect(JSON.stringify(rows)).not.toContain('select 1')
 })
+
+// LC-2209: `gh api` through Bash is how sessions open PRs now that the GitHub MCP server is retired.
+test('a gh api PR create reaches the check with the command; a deny stops it', async ($: any, on: any) => {
+  const w = world(on, { stdout: DENY })
+  const command = 'gh api repos/o/r/pulls -f head=b -F body=@b.md'
+  const r: any = await $.tool.call({ tool: 'Bash', command })
+  expect(String(r.deny ?? r.text)).toContain('[mod:lch600-review-gate] review first')
+  expect(w.reached.length).toBe(0)
+  const sent = JSON.parse(w.runs[0]!.stdin)
+  expect(sent.tool_name).toBe('Bash')
+  expect(sent.tool_input.command).toBe(command)
+})
+
+test('a gh api ready_for_review in shadow goes through with the note toasted', async ($: any, on: any) => {
+  const w = world(on, { stdout: SHADOW })
+  const r: any = await $.tool.call({ tool: 'Bash', command: 'gh api -X POST repos/o/r/pulls/5/ccr/ready_for_review' })
+  expect(r.deny).toBeUndefined()
+  expect(w.reached.length).toBe(1)
+  expect(w.toasts[0]).toContain('SHADOW would-deny')
+})
+
+for (const command of ['git status', 'ls pulls', 'gh pr list', 'gh api repos/o/r/issues -f title=x']) {
+  test(`Bash "${command}" never starts the check`, async ($: any, on: any) => {
+    const w = world(on, { stdout: DENY })
+    const r: any = await $.tool.call({ tool: 'Bash', command })
+    expect(r.deny).toBeUndefined()
+    expect(w.runs.length).toBe(0)
+  })
+}
+
+test('a failing check on a gh api PR call lets it through (fail open)', async ($: any, on: any) => {
+  const w = world(on, { throws: true })
+  const r: any = await $.tool.call({ tool: 'Bash', command: 'gh api repos/o/r/pulls -f head=b' })
+  expect(r.deny).toBeUndefined()
+  expect(w.reached.length).toBe(1)
+})

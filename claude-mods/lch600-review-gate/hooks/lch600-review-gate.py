@@ -84,6 +84,13 @@ DISPATCH_TRIGGERS = {"workflow_dispatch", "workflow_call"}
 # trigger counts, so a reusable workflow other workflows call (workflow_call, e.g. worker-canary-deploy.yml under 13
 # deploy-* callers) never passes, and file names in the rule's `refuse` list (deploy, migration, rotation) stay gated.
 LEAF_TRIGGERS = {"workflow_dispatch"}
+# dispatch_retire (LC-2209, operator decision 2026-12-20 "fix it, then switch it on"; ci-speed board request 957):
+# DELETING a workflow that only a person starts, and that nothing left in the repo names, removes runner load and never
+# changes how another PR is tested, merged or deployed (#5846 retired run-jira-archive.yml this way). Not covered, so
+# still gated: a schedule (a watchdog or breaker could vanish unseen; it also needs supabase/github_schedules.json,
+# which has no pass rule), workflow_call (callers break), any push/PR trigger (#5377), and a file still named anywhere
+# on the PR's head (a pg_cron dispatch, a `gh workflow run`, a `uses:`, a lane entry).
+RETIRE_TRIGGERS = {"workflow_dispatch"}
 
 
 def load_rules(path: str = PATHS_FILE) -> dict:
@@ -92,6 +99,10 @@ def load_rules(path: str = PATHS_FILE) -> dict:
     if data.get("mode") not in ("shadow", "enforce"):
         raise ValueError("paths.json: mode must be shadow or enforce")
     _when(str(data.get("shadow_until")) + "T00:00:00+00:00") or _bad("shadow_until must be YYYY-MM-DD")
+    if data.get("bash_mode", "shadow") not in ("shadow", "enforce"):
+        raise ValueError("paths.json: bash_mode must be shadow or enforce")
+    if "bash_shadow_until" in data:
+        _when(str(data["bash_shadow_until"]) + "T00:00:00+00:00") or _bad("bash_shadow_until must be YYYY-MM-DD")
     for name, r in [("default", data.get("default"))] + list((data.get("repos") or {}).items()):
         r = r or {}
         for k in ("gate", "ask_seconds"):
@@ -108,6 +119,12 @@ def load_rules(path: str = PATHS_FILE) -> dict:
         for pat, cfg in list(r["new_ok"].items()) + list(r["append_ok"].items()):
             if not isinstance(cfg, dict) or cfg.get("rule") not in ("dispatch_only", "dispatch_leaf", "lines", "selftest_block", "json_grow"):
                 raise ValueError(f"paths.json: {name} {pat}: unknown rule")
+        # retire_ok (LC-2209) is optional, so repos without retirements need no empty object.
+        if not isinstance(r.get("retire_ok", {}), dict):
+            raise ValueError(f"paths.json: {name}.retire_ok must be an object")
+        for pat, cfg in (r.get("retire_ok") or {}).items():
+            if not isinstance(cfg, dict) or cfg.get("rule") != "dispatch_retire":
+                raise ValueError(f"paths.json: {name} retire_ok {pat}: unknown rule")
     return data
 
 
@@ -141,8 +158,9 @@ def _gated(path: str, r: dict) -> bool:
 
 def _rule_cfg(path: str, status: str, r: dict) -> dict | None:
     """The pass rule for this change, if any. A dispatch_leaf rule whose `refuse` names this file is no rule at all."""
-    cfg = _rule_for(path, r["new_ok"]) if status == "A" else _rule_for(path, r["append_ok"]) if status == "M" else None
-    if cfg and cfg.get("rule") == "dispatch_leaf" and _match(os.path.basename(path), cfg.get("refuse") or []):
+    cfg = (_rule_for(path, r["new_ok"]) if status == "A" else _rule_for(path, r["append_ok"]) if status == "M"
+           else _rule_for(path, r.get("retire_ok") or {}) if status == "D" else None)
+    if cfg and cfg.get("rule") in ("dispatch_leaf", "dispatch_retire") and _match(os.path.basename(path), cfg.get("refuse") or []):
         return None
     return cfg
 
@@ -217,7 +235,8 @@ def json_grow(base_text, head_text, cfg: dict) -> bool:
         base, head = json.loads(base_text), json.loads(head_text)
     except (TypeError, ValueError):
         return False
-    return isinstance(base, dict) and isinstance(head, dict) and _grow_ok(base, head, set(cfg.get("grow") or []), "")
+    return (isinstance(base, dict) and isinstance(head, dict)
+            and _grow_ok(base, head, set(cfg.get("grow") or []), "", set(cfg.get("shrink") or [])))
 
 
 def _only_gained(b, h) -> bool:
@@ -229,16 +248,23 @@ def _only_gained(b, h) -> bool:
     return False
 
 
-def _grow_ok(base: dict, head: dict, grow: set, prefix: str) -> bool:
+def _only_lost(b, h) -> bool:
+    """A list kept no new entry: everything in the head was already in the base (LC-2209 `shrink`)."""
+    return isinstance(b, list) and isinstance(h, list) and all(e in b for e in h)
+
+
+def _grow_ok(base: dict, head: dict, grow: set, prefix: str, shrink: set = frozenset()) -> bool:
+    """`shrink` lists may only lose entries (a retired job leaving infra/ops-lane.json; ops_lane_lint still fails a
+    live schedule that is missing from the lane). A list in both may gain or lose, one direction per list."""
     for k in set(base) | set(head):
         if k.startswith("_"):
             continue
         path, b, h = prefix + k, base.get(k), head.get(k)
-        if path in grow:
-            if not _only_gained(b, h):
+        if path in grow or path in shrink:
+            if not ((path in grow and _only_gained(b, h)) or (path in shrink and _only_lost(b, h))):
                 return False
-        elif any(g.startswith(path + ".") for g in grow) and isinstance(b, dict) and isinstance(h, dict):
-            if not _grow_ok(b, h, grow, path + "."):
+        elif any(g.startswith(path + ".") for g in grow | shrink) and isinstance(b, dict) and isinstance(h, dict):
+            if not _grow_ok(b, h, grow, path + ".", shrink):
                 return False
         elif b != h:
             return False
@@ -298,6 +324,36 @@ def dispatch_edit(base_text, head_text, allowed=DISPATCH_TRIGGERS) -> bool:
     return bool(tb) and bool(th) and tb <= allowed and th <= allowed and bool(rb) and rb == runs_on(head)
 
 
+def retire_passes(c: dict) -> bool:
+    """A deleted workflow that only a person could start (RETIRE_TRIGGERS) and that the head no longer names
+    (`referenced` is False only when a search ran and found nothing). Unreadable base or no search: gated."""
+    t = workflow_triggers((c.get("base_text") or "").splitlines())
+    return bool(t) and t <= RETIRE_TRIGGERS and c.get("referenced") is False
+
+
+def head_names(run, ref: str, name: str, top: str | None = None) -> bool | None:
+    """Does any file on `ref` still name `name`? None when the search could not run (counts as named)."""
+    argv = (["git", "-C", top] if top else ["git"]) + ["grep", "-l", "-F", name, ref]
+    rc, out = run(argv)
+    return bool(out.strip()) if rc in (0, 1) else None
+
+
+def _shrink_ok_names(c: dict, deleted: set) -> bool:
+    """`shrink` entries may only leave a lane together with their deleted workflow file (board request 957 item 1c)."""
+    try:
+        b, h = json.loads(c.get("base_text") or ""), json.loads(c.get("head_text") or "")
+    except ValueError:
+        return False
+    if not isinstance(b, dict) or not isinstance(h, dict):
+        return False
+    gone = set()
+    for k in c.get("shrink_keys") or ():
+        bl, hl = b.get(k), h.get(k)
+        if isinstance(bl, list) and isinstance(hl, list):
+            gone |= {str(e) for e in bl if e not in hl}
+    return gone <= deleted
+
+
 def _new_passes(cfg: dict, c: dict) -> bool:
     if cfg["rule"] in ("dispatch_only", "dispatch_leaf"):
         t = workflow_triggers(c.get("added") or [])
@@ -309,6 +365,8 @@ def gated_changes(changes: list[dict], r: dict) -> list[str]:
     """Paths among `changes` that need a review. A change: {path, status A/M/D/R, removed, added, hunks,
     base_text, head_text}; the text fields are read only for files whose rule needs them."""
     paths = {c["path"] for c in changes}
+    deleted = {os.path.basename(c["path"]) for c in changes
+               if c["status"] == "D" and c["path"].startswith(".github/workflows/")}
     out = []
     for c in changes:
         path, status = c["path"], c["status"]
@@ -318,7 +376,11 @@ def gated_changes(changes: list[dict], r: dict) -> list[str]:
         if gen and gen not in paths:
             continue  # generated output: its inputs are judged on their own, and `quick` refuses a hand edit
         cfg = _rule_cfg(path, status, r)
-        if cfg and (_new_passes(cfg, c) if status == "A" else _append_passes(cfg, c)):
+        if cfg and cfg.get("shrink") and not _shrink_ok_names(dict(c, shrink_keys=cfg["shrink"]), deleted):
+            out.append(path)
+            continue
+        if cfg and (_new_passes(cfg, c) if status == "A" else retire_passes(c) if status == "D"
+                    else _append_passes(cfg, c)):
             continue
         out.append(path)
     return out
@@ -329,7 +391,9 @@ def needs_content(path: str, status: str, r: dict) -> tuple[bool, bool]:
     if not _gated(path, r):
         return False, False
     cfg = _rule_cfg(path, status, r)
-    return bool(cfg), bool(cfg and (cfg["rule"] == "json_grow" or (status == "M" and cfg["rule"] in ("dispatch_only", "dispatch_leaf"))))
+    return (bool(cfg) and status != "D",
+            bool(cfg and (cfg["rule"] in ("json_grow", "dispatch_retire")
+                          or (status == "M" and cfg["rule"] in ("dispatch_only", "dispatch_leaf")))))
 
 
 def payload_rules(payload: dict, rules: dict) -> dict:
@@ -649,6 +713,8 @@ def changes_from_git(top: str, base: str, ref: str, r: dict, run=_run) -> list[d
             # An unreadable side comes back as empty text, which json_grow refuses, so the file stays gated.
             c["base_text"] = run(["git", "-C", top, "show", f"origin/{base}:{c['path']}"])[1]
             c["head_text"] = run(["git", "-C", top, "show", f"{ref}:{c['path']}"])[1]
+        if c["status"] == "D" and texts:
+            c["referenced"] = head_names(run, ref, os.path.basename(c["path"]), top)
         changes.append(c)
     return changes
 
@@ -700,6 +766,8 @@ def replay(since: str, rules: dict, owner: str = "brand-bridge-media", repo: str
             if texts:
                 c["base_text"] = run(["git", "show", f"{sha}^:{c['path']}"])[1]
                 c["head_text"] = run(["git", "show", f"{sha}:{c['path']}"])[1]
+            if c["status"] == "D" and texts:
+                c["referenced"] = head_names(run, sha, os.path.basename(c["path"]))
             changes.append(c)
         hit = gated_changes(changes, r)
         if hit and not is_exempt(subject, ""):
@@ -707,13 +775,157 @@ def replay(since: str, rules: dict, owner: str = "brand-bridge-media", repo: str
     return out
 
 
+# ---- the same gate on `gh api` (LC-2209) ------------------------------------------------------------------------------
+# The org retired the GitHub MCP server (2026-12), so sessions open PRs with `gh api repos/O/R/pulls` and leave draft
+# with `gh api -X POST repos/O/R/pulls/N/ccr/ready_for_review` through Bash. A gate that watched only the MCP tools
+# stopped seeing them: 58 of the 74 would-denies in the 2026-12-18 read had no review line, and nothing had warned.
+
+GH_HINT = re.compile(r"\bgh\b[^\n]*\bapi\b[^\n]*pulls")
+GH_PR_HINT = re.compile(r"\bgh\b[^\n]*\bapi\b[^\n]*(?:-X\s*POST|--method[ =]POST|ready_for_review|\s-[fF]\s|--input)")
+GH_PULLS = re.compile(r"^(?:/?repos/)([^/\s]+)/([^/\s]+)/pulls(?:/(\d+)((?:/ccr)?/ready_for_review)?)?/?$")
+
+
+def _gh_api_args(command: str) -> list[list[str]]:
+    """The argument lists of every `gh api ...` in a shell command line (split on ;, &&, ||, |)."""
+    import shlex
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return []
+    out, cur = [], []
+    for t in toks + [";"]:
+        if t and set(t) <= set(";&|"):
+            if len(cur) >= 2 and os.path.basename(cur[0]) == "gh" and cur[1] == "api":
+                out.append(cur[2:])
+            cur = []
+        else:
+            cur.append(t)
+    return out
+
+
+def _field_value(v: str, cwd: str) -> str | None:
+    """A -F/-f value; `@file` is read from disk (None when unreadable, `@-` is stdin and cannot be seen)."""
+    if v.startswith("@"):
+        if v == "@-":
+            return None
+        try:
+            with open(os.path.join(cwd, v[1:]), encoding="utf-8") as fh:
+                return fh.read()
+        except OSError:
+            return None
+    return v
+
+
+def parse_gh_pr(command: str, cwd: str) -> dict | None:
+    """{kind: create|ready, owner, repo, number, fields} for a `gh api` PR create or ready_for_review, else None.
+    A body that cannot be read (stdin, missing file) comes back as fields['body'] = None."""
+    for args in _gh_api_args(command):
+        method, path, fields, i = None, None, {}, 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-X", "--method") and i + 1 < len(args):
+                method, i = args[i + 1].upper(), i + 2
+                continue
+            if a.startswith("--method="):
+                method = a.split("=", 1)[1].upper()
+            elif a == "--input" and i + 1 < len(args):
+                fields["body"], i = None, i + 2  # a JSON body file or stdin: the gate does not parse it (CI judges it)
+                continue
+            elif a in ("-f", "-F", "--field", "--raw-field") and i + 1 < len(args):
+                k, _, v = args[i + 1].partition("=")
+                fields[k] = _field_value(v, cwd) if a in ("-F", "--field") else v
+                i += 2
+                continue
+            elif not a.startswith("-") and path is None:
+                path = a
+            i += 1
+        m = GH_PULLS.match(path or "")
+        if not m:
+            continue
+        owner, repo, number, ready = m.groups()
+        if ready and (method or "GET") in ("POST", "PUT"):  # the ccr route takes POST; PUT kept for a direct form
+            return {"kind": "ready", "owner": owner, "repo": repo, "number": number, "fields": fields}
+        if not number and (method or ("POST" if fields else "GET")) == "POST":
+            return {"kind": "create", "owner": owner, "repo": repo, "number": None, "fields": fields}
+    return None
+
+
+def _resolve_placeholders(owner: str, repo: str, cwd: str, run=_run) -> tuple[str, str]:
+    """gh fills {owner}/{repo} from the current checkout's origin; do the same."""
+    if owner != "{owner}" and repo != "{repo}":
+        return owner, repo
+    rc, url = run(["git", "-C", cwd, "remote", "get-url", "origin"])
+    m = re.search(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$", url.strip()) if rc == 0 else None
+    return (m.group(1), m.group(2)) if m else (owner, repo)
+
+
+def gh_payload(payload: dict, run=_run) -> dict | None:
+    """Turn a Bash `gh api` PR call into the payload the MCP path already judges, or None when it is not one.
+    create: tool_input from the fields; ready: the PR's head, title, body and files read with `gh api` now."""
+    cmd = str((payload.get("tool_input") or {}).get("command") or "")
+    cwd = str(payload.get("cwd") or os.getcwd())
+    g = parse_gh_pr(cmd, cwd)
+    if not g:
+        return None
+    owner, repo = _resolve_placeholders(g["owner"], g["repo"], cwd, run)
+    base = {k: v for k, v in payload.items() if k not in ("tool_name", "tool_input")}
+    if g["kind"] == "create":
+        f = g["fields"]
+        if f.get("draft") == "true":  # field values are always text (_field_value)
+            return None  # a draft is still being worked on; leaving draft is the gated move
+        inp = {"owner": owner, "repo": repo, "head": f.get("head") or "", "base": f.get("base") or "main",
+               "title": f.get("title") or "", "body": f.get("body")}
+        return {**base, "tool_name": "Bash:gh-create-pr", "tool_input": inp, "body_unreadable": f.get("body") is None}
+    rc, pr = run(["gh", "api", f"repos/{owner}/{repo}/pulls/{g['number']}"])
+    rc2, files = run(["gh", "api", f"repos/{owner}/{repo}/pulls/{g['number']}/files?per_page=100"])
+    try:
+        pr, files = json.loads(pr) if rc == 0 else None, json.loads(files) if rc2 == 0 else None
+    except ValueError:
+        pr = files = None
+    if not isinstance(pr, dict) or not isinstance(files, list):
+        return {**base, "tool_name": "Bash:gh-ready-pr", "tool_input": {"owner": owner, "repo": repo}, "unreadable": True}
+    inp = {"owner": owner, "repo": repo, "head": str((pr.get("head") or {}).get("ref") or ""),
+           "title": str(pr.get("title") or ""), "body": str(pr.get("body") or "")}
+    return {**base, "tool_name": "Bash:gh-ready-pr", "tool_input": inp, "pr_files": files}
+
+
+def bash_rules(rules: dict) -> dict:
+    """The `gh api` path runs in its own mode (board request 957: new matching runs in shadow for 7 days first)."""
+    return dict(rules, mode=rules.get("bash_mode", "shadow"), shadow_until=rules.get("bash_shadow_until", "1970-01-01"))
+
+
+def bash_decide(payload: dict, rules: dict, run=_run) -> dict | None:
+    """The answer for a Bash call: None for anything that is not a `gh api` PR create or ready_for_review.
+    A PR call whose body or files cannot be read is NOT CHECKED (a note, never a pass); the CI step still judges it."""
+    cmd = str((payload.get("tool_input") or {}).get("command") or "")
+    # LC-2209 waived: a cost guard (register.ts pre-filters the same way); without it parse_gh_pr still answers None.
+    if not GH_HINT.search(cmd):
+        return None
+    g = gh_payload(payload, run)
+    if g is None:
+        if GH_PR_HINT.search(cmd):
+            return decide({"tool_input": {}}, None, rules)  # looks like a PR call we could not parse
+        return None
+    if g.get("unreadable") or g.get("body_unreadable"):
+        return decide(g, None, rules)
+    r = payload_rules(g, rules)
+    return decide(g, changed_files(g, r, run), bash_rules(rules))
+
+
 def main() -> int:
     try:
         payload = json.load(sys.stdin)
         tool = str(payload.get("tool_name") or "")
+        rules = load_rules()
+        if tool == "Bash":
+            out = bash_decide(payload, rules)
+            if out:
+                print(json.dumps(out))
+            return 0
         if not tool.endswith(("__create_pull_request", "__update_pull_request")):
             return 0
-        rules = load_rules()
         r = payload_rules(payload, rules)
         out = decide(payload, changed_files(payload, r), rules)
         if out:
@@ -770,615 +982,13 @@ def replay_cli(argv: list[str], run=_run) -> int:
 
 
 def _selftest() -> int:
-    results: list[tuple[str, bool]] = []
-
-    def check(label, got, want):
-        results.append((label, got == want))
-        if got != want:
-            print(f"FAIL {label}: got {got!r}, want {want!r}")
-
-    rules = load_rules()
-    infra = repo_rules(rules, "brand-bridge-media", "bbm-infrastructure")
-    check("rules: repo lookup ignores case", repo_rules(rules, "Brand-Bridge-Media", "BBM-Infrastructure") is infra, True)
-    check("rules: unknown repo gets default", repo_rules(rules, "o", "r") is rules["default"], True)
-    check("rules: shipped in shadow mode", rules["mode"], "shadow")
-
-    def ch(path, status="M", removed=(), added=(), hunks=None, base=None, head=None):
-        return {"path": path, "status": status, "removed": list(removed), "added": list(added),
-                "hunks": [list(added)] if hunks is None and added else hunks or [], "base_text": base, "head_text": head}
-
-    check("edit to a workflow gated", gated_changes([ch(".github/workflows/deploy.yml")], infra), [".github/workflows/deploy.yml"])
-    end = str(rules["shadow_until"])
-    after = (datetime.fromisoformat(end) + timedelta(days=1)).strftime("%Y-%m-%d")
-    check(f"rules: shadow has an end date (on {end} read the replay and decide)", today_ok_for_shadow(rules), True)
-    check("shadow: day after the end fails", today_ok_for_shadow(rules, after), False)
-    check("shadow: last day passes", today_ok_for_shadow(rules, end), True)
-    check("enforce: no end date needed", today_ok_for_shadow(dict(rules, mode="enforce"), "2099-01-01"), True)
-    check("generated tests.yml, generator unchanged: passes", gated_changes([ch(".github/workflows/tests.yml")], infra), [])
-    check("generated tests.yml, generator changed: gated", gated_changes(
-          [ch(".github/workflows/tests.yml"), ch("scripts/ci/tests_suites.py")], infra),
-          [".github/workflows/tests.yml", "scripts/ci/tests_suites.py"])
-    check("generated manifest, generator unchanged: passes", gated_changes([ch("scripts/ci/tests_suites.json")], infra), [])
-    DISPATCH = ["name: x", "on:", "  workflow_dispatch:", "    inputs:", "      a: {}", "jobs:", "  j:", "    runs-on: x"]
-    check("deleted workflow gated", gated_changes([ch(".github/workflows/x.yml", "D")], infra), [".github/workflows/x.yml"])
-    check("new test-*.yml, dispatch only: passes", gated_changes([ch(".github/workflows/test-foo.yml", "A", added=DISPATCH)], infra), [])
-    check("new run-*.yml, dispatch + call: passes", gated_changes([ch(".github/workflows/run-foo.yml", "A",
-          added=["on: [workflow_dispatch, workflow_call]"])], infra), [])
-    check("new test-*.yml on pull_request: gated", gated_changes([ch(".github/workflows/test-foo.yml", "A",
-          added=["on:", "  pull_request:", "  workflow_dispatch:"])], infra), [".github/workflows/test-foo.yml"])
-    check("new run-*.yml on schedule: gated", gated_changes([ch(".github/workflows/run-foo.yml", "A",
-          added=["'on':", "  schedule:", "    - cron: '0 * * * *'"])], infra), [".github/workflows/run-foo.yml"])
-    check("new test-*.yml with no on: gated", gated_changes([ch(".github/workflows/test-foo.yml", "A", added=["jobs:"])], infra),
-          [".github/workflows/test-foo.yml"])
-    check("triggers: inline push", workflow_triggers(["on: push # c"]), {"push"})
-    check("triggers: list form", workflow_triggers(["on:", "  - push", "  - workflow_dispatch"]), {"push", "workflow_dispatch"})
-    check("triggers: nested keys ignored", workflow_triggers(["on:", "  workflow_call:", "    inputs:", "      pull_request: {}"]),
-          {"workflow_call"})
-    check("triggers: blank and comment lines skipped", workflow_triggers(["on:", "", "  # x", "  workflow_dispatch:"]),
-          {"workflow_dispatch"})
-    check("triggers: empty on block", workflow_triggers(["on:", "jobs:"]), None)
-    check("edited run-*.yml gated", gated_changes([ch(".github/workflows/run-foo.yml")], infra), [".github/workflows/run-foo.yml"])
-    # LC-2207 (board request 238): an in-place edit of a dispatch-only test-*/run-* job passes when it stays
-    # dispatch-only and keeps its runners; anything else, or a side we cannot read, stays gated.
-    WF = "\n".join(DISPATCH)
-    WF2 = WF.replace("      a: {}", "      a: {}\n      b: {}")
-
-    def edit(path, base, head):
-        return [ch(path, removed=["x"], added=["y"], base=base, head=head)]
-    check("edit: test-*.yml stays dispatch-only, same runner, passes",
-          gated_changes(edit(".github/workflows/test-foo.yml", WF, WF2), infra), [])
-    check("edit: run-*.yml stays dispatch + call, passes", gated_changes(edit(".github/workflows/run-foo.yml",
-          WF, WF.replace("  workflow_dispatch:", "  workflow_dispatch:\n  workflow_call:")), infra), [])
-    check("edit: adds pull_request, gated", gated_changes(edit(".github/workflows/test-foo.yml",
-          WF, WF.replace("on:", "on:\n  pull_request:")), infra), [".github/workflows/test-foo.yml"])
-    check("edit: adds schedule, gated", gated_changes(edit(".github/workflows/run-foo.yml",
-          WF, WF.replace("on:", "on:\n  schedule:\n    - cron: '0 * * * *'")), infra), [".github/workflows/run-foo.yml"])
-    check("edit: base was not dispatch-only, gated", gated_changes(edit(".github/workflows/run-foo.yml",
-          WF.replace("on:", "on:\n  push:"), WF), infra), [".github/workflows/run-foo.yml"])
-    check("edit: runs-on changed, gated", gated_changes(edit(".github/workflows/test-foo.yml",
-          WF, WF.replace("runs-on: x", "runs-on: ubuntu-latest")), infra), [".github/workflows/test-foo.yml"])
-    check("edit: no base text (connector), gated", gated_changes(edit(".github/workflows/test-foo.yml", None, WF), infra),
-          [".github/workflows/test-foo.yml"])
-    check("edit: unreadable on block, gated", gated_changes(edit(".github/workflows/test-foo.yml",
-          "jobs:\n  j:\n    runs-on: x", "jobs:\n  j:\n    runs-on: x"), infra), [".github/workflows/test-foo.yml"])
-    check("runs-on: block list kept as text", runs_on(["  j:", "    runs-on:", "      - self-hosted", "      - bbm-ci", "    steps:"]),
-          ["- self-hosted\n- bbm-ci"])
-    check("runs-on: blank and comment lines inside a block are skipped",
-          runs_on(["    runs-on:", "", "      # pool", "      - a", "    steps:"]), ["- a"])
-    check("runs-on: block list change differs", runs_on(["    runs-on:", "      - a"]) == runs_on(["    runs-on:", "      - b"]), False)
-    check("content: text for an edited dispatch-only workflow", needs_content(".github/workflows/test-foo.yml", "M", infra), (True, True))
-    check("content: no text for a new dispatch-only workflow", needs_content(".github/workflows/test-foo.yml", "A", infra), (True, False))
-    check("dispatch edit: empty head refused", dispatch_edit(WF, ""), False)
-    check("dispatch edit: no runs-on on either side, gated", dispatch_edit("on:\n  workflow_dispatch:\n",
-          "on:\n  workflow_dispatch:\njobs:\n  x:\n    steps:\n      - run: echo hi\n"), False)
-    check("new deploy workflow gated", gated_changes([ch(".github/workflows/deploy-x.yml", "A")], infra),
-          [".github/workflows/deploy-x.yml"])
-    block = ["# LC-1 new selftest", "run_one lc1_thing \\", "    python3 x.py --selftest \\", "    --quiet", ""]
-    check("selftest: run_one block passes", gated_changes([ch("scripts/run_selftests.sh", added=block)], infra), [])
-    check("selftest: exit 0 gated", gated_changes([ch("scripts/run_selftests.sh", added=["exit 0"])], infra),
-          ["scripts/run_selftests.sh"])
-    check("selftest: stray indented line gated", gated_changes([ch("scripts/run_selftests.sh", added=["  exit 0"])], infra),
-          ["scripts/run_selftests.sh"])
-    check("selftest: line after a block ends gated", gated_changes([ch("scripts/run_selftests.sh",
-          added=["run_one a \\", "    x", "    exit 0"])], infra), ["scripts/run_selftests.sh"])
-    check("selftest: edited line gated", gated_changes([ch("scripts/run_selftests.sh", removed=["a"], added=block)], infra),
-          ["scripts/run_selftests.sh"])
-    check("modified file with no hunks gated", gated_changes([ch("scripts/run_selftests.sh")], infra), ["scripts/run_selftests.sh"])
-    tiers = {"_why": "x", "max_files": 9, "tier0": ["docs/*"], "tier2": ["a"], "tier1_pin": [],
-             "label_tiers": {"t1_strict": ["s"], "t2": ["m"], "sql_classified": ["q"]}}
-
-    def tiers_change(**kw):
-        head = json.loads(json.dumps(tiers))
-        for k, v in kw.items():
-            if "." in k:
-                a, b = k.split(".")
-                head[a][b] = v
-            else:
-                head[k] = v
-        return [ch("scripts/ci/risk_tiers.json", added=["x"], base=json.dumps(tiers), head=json.dumps(head))]
-    check("risk tiers: tier2 grows, passes", gated_changes(tiers_change(tier2=["a", "b"]), infra), [])
-    check("risk tiers: t1_strict grows, passes", gated_changes(tiers_change(**{"label_tiers.t1_strict": ["s", "t"]}), infra), [])
-    check("risk tiers: tier0 grows, gated", gated_changes(tiers_change(tier0=["docs/*", "scripts/*"]), infra),
-          ["scripts/ci/risk_tiers.json"])
-    check("risk tiers: tier2 loses an entry, gated", gated_changes(tiers_change(tier2=["b"]), infra), ["scripts/ci/risk_tiers.json"])
-    check("risk tiers: max_files changed, gated", gated_changes(tiers_change(max_files=99), infra), ["scripts/ci/risk_tiers.json"])
-    check("risk tiers: sql_classified changed, gated", gated_changes(
-          tiers_change(**{"label_tiers.sql_classified": ["q", "r"]}), infra), ["scripts/ci/risk_tiers.json"])
-    check("risk tiers: _why changed, passes", gated_changes(tiers_change(_why="y"), infra), [])
-    check("risk tiers: no base text (connector), gated", gated_changes([ch("scripts/ci/risk_tiers.json", added=["x"])], infra),
-          ["scripts/ci/risk_tiers.json"])
-    check("json grow: not an object", json_grow("[]", "[]", {"grow": []}), False)
-    check("json grow: grow key turned into a string", json_grow('{"a": []}', '{"a": "x"}', {"grow": ["a"]}), False)
-    check("json grow: nested parent not a dict", json_grow('{"a": {"b": []}}', '{"a": 1}', {"grow": ["a.b"]}), False)
-    cfg = {"_why": "x", "exclude_jobs": {"j": "r"}, "trimmed_pr_paths": {"s1": ["a"]}, "min_suites": 3}
-
-    def cfg_change(**kw):
-        return [ch("scripts/ci/tests_suites.config.json", added=["x"], base=json.dumps(cfg), head=json.dumps(dict(cfg, **kw)))]
-    check("suite config: new suite paths, passes", gated_changes(cfg_change(trimmed_pr_paths={"s1": ["a"], "s2": ["b"]}), infra), [])
-    check("suite config: suite gains a path, passes", gated_changes(cfg_change(trimmed_pr_paths={"s1": ["a", "c"]}), infra), [])
-    check("suite config: suite loses a path, gated", gated_changes(cfg_change(trimmed_pr_paths={"s1": []}), infra),
-          ["scripts/ci/tests_suites.config.json"])
-    check("suite config: suite removed, gated", gated_changes(cfg_change(trimmed_pr_paths={}), infra),
-          ["scripts/ci/tests_suites.config.json"])
-    check("suite config: exclusion added, gated", gated_changes(cfg_change(exclude_jobs={"j": "r", "k": "r"}), infra),
-          ["scripts/ci/tests_suites.config.json"])
-    check("suite config: min_suites changed, gated", gated_changes(cfg_change(min_suites=1), infra),
-          ["scripts/ci/tests_suites.config.json"])
-    check("append to a non-append file gated", gated_changes([ch("scripts/ci/merge_train.json", added=["1"])], infra),
-          ["scripts/ci/merge_train.json"])
-    check("lines rule still works where configured", _append_passes({"rule": "lines"}, ch("x", added=["a"])), True)
-    check("lines rule: no removed key", _append_passes({"rule": "lines"}, {"added": ["a"]}), True)
-    check("lines rule: no added key", _append_passes({"rule": "lines"}, {"removed": ["a"]}), False)
-    check("append rule: row kept with a comma", _is_append(["a"], ["a,", "b"]), True)
-    check("only gained: list against a map", _only_gained([], {}), False)
-    check("only gained: map against a list", _only_gained({}, []), False)
-    check("content: ungated file in a rule map", needs_content("x", "A", {"gate": [], "new_ok": {"x": {"rule": "dispatch_only"}},
-          "append_ok": {}}), (False, False))
-    check("flow text: no seconds question by default", "seconds" in flow_text(["a"]), False)
-    check("unknown rule never passes", _append_passes({"rule": "nope"}, ch("x", added=["a"])), False)
-    check("unknown new rule never passes", _new_passes({"rule": "nope"}, ch("x", "A", added=["on: workflow_dispatch"])), False)
-    check("content: hunks for an append file", needs_content("scripts/run_selftests.sh", "M", infra), (True, False))
-    check("content: text for a json_grow file", needs_content("scripts/ci/risk_tiers.json", "M", infra), (True, True))
-    check("content: nothing for a plain gated file", needs_content(".github/workflows/deploy.yml", "M", infra), (False, False))
-    check("content: nothing for an ungated file", needs_content("README.md", "M", infra), (False, False))
-    # LC-2209 (board request 602): not_gated carve-outs and the dispatch_leaf widening.
-    check("not_gated: operator mail script passes", gated_changes([ch("scripts/ci/needs_you_mail.py")], infra), [])
-    check("not_gated: incident_mail_* glob passes", gated_changes([ch("scripts/ci/incident_mail_gate.py")], infra), [])
-    check("not_gated: a desk doc passes", gated_changes([ch("scripts/ci/lch600_review_desk.md")], infra), [])
-    check("not_gated: merge tick still gated", gated_changes([ch("scripts/ci/trunk_admit.py")], infra), ["scripts/ci/trunk_admit.py"])
-    check("not_gated: no content read", needs_content("scripts/ci/needs_you_mail.py", "M", infra), (False, False))
-    check("not_gated: absent key is no carve-out", gated_changes([ch("a.py")], {"gate": ["*"], "new_ok": {}, "append_ok": {},
-          "derived": {}}), ["a.py"])
-    leaf_new = ["on:", "  workflow_dispatch: {}", "jobs:", "  j:", "    runs-on: x"]
-    called = ["on:", "  workflow_call: {}", "jobs:", "  j:", "    runs-on: x"]
-    pushed = ["on:", "  workflow_dispatch: {}", "  push:", "    branches: [main]", "jobs:", "  j:", "    runs-on: x"]
-    check("leaf: new dispatch-only email-routing-setup.yml passes (request 602)",
-          gated_changes([ch(".github/workflows/email-routing-setup.yml", "A", added=leaf_new)], infra), [])
-    check("leaf: new manual-only workflow passes", gated_changes([ch(".github/workflows/app-tool.yml", "A", added=leaf_new)],
-          infra), [])
-    check("leaf: new reusable (workflow_call) workflow gated",
-          gated_changes([ch(".github/workflows/app-tool.yml", "A", added=called)], infra), [".github/workflows/app-tool.yml"])
-    check("leaf: new push-triggered workflow gated",
-          gated_changes([ch(".github/workflows/app-tool.yml", "A", added=pushed)], infra), [".github/workflows/app-tool.yml"])
-    check("leaf: new deploy-* manual workflow gated (refuse)",
-          gated_changes([ch(".github/workflows/deploy-x.yml", "A", added=leaf_new)], infra), [".github/workflows/deploy-x.yml"])
-    check("leaf: run-* keeps its older dispatch_only rule, refuse list not applied",
-          gated_changes([ch(".github/workflows/run-db-migration-fix.yml", "A", added=leaf_new)], infra) != [], False)
-    check("leaf: new rotate-* workflow gated (refuse)",
-          gated_changes([ch(".github/workflows/rotate-key.yml", "A", added=leaf_new)], infra), [".github/workflows/rotate-key.yml"])
-    base_leaf = "\n".join(leaf_new)
-    check("leaf: manual-only edit, runners same, passes", gated_changes([ch(".github/workflows/app-tool.yml", added=["y"],
-          base=base_leaf, head=base_leaf + "\n# note")], infra), [])
-    check("leaf: edit adding workflow_call gated", gated_changes([ch(".github/workflows/app-tool.yml", added=["y"],
-          base=base_leaf, head="\n".join(called))], infra), [".github/workflows/app-tool.yml"])
-    check("leaf: edit of a reusable workflow gated", gated_changes([ch(".github/workflows/worker-canary-deploy.yml",
-          added=["y"], base="\n".join(called), head="\n".join(called) + "\n# n")], infra),
-          [".github/workflows/worker-canary-deploy.yml"])
-    check("leaf: edit changing runners gated", gated_changes([ch(".github/workflows/app-tool.yml", added=["y"],
-          base=base_leaf, head=base_leaf.replace("runs-on: x", "runs-on: y"))], infra), [".github/workflows/app-tool.yml"])
-    check("leaf: needs base and head text", needs_content(".github/workflows/app-tool.yml", "M", infra), (True, True))
-    check("leaf: refused name reads nothing", needs_content(".github/workflows/deploy-x.yml", "M", infra), (False, False))
-    check("leaf: test-* keeps dispatch_only (workflow_call ok)",
-          gated_changes([ch(".github/workflows/test-x.yml", "A", added=called)], infra), [])
-    lane = {"_doc": "d", "on_ops": ["a"], "ops_callees": [], "ops_dispatched": ["b"], "pending": [], "exempt": {"k": "v"}}
-
-    def lane_change(**kw):
-        return [ch("infra/ops-lane.json", added=["x"], base=json.dumps(lane), head=json.dumps(dict(lane, **kw)))]
-    check("ops-lane: on_ops grows, passes", gated_changes(lane_change(on_ops=["a", "c"]), infra), [])
-    check("ops-lane: ops_dispatched grows, passes", gated_changes(lane_change(ops_dispatched=["b", "d"]), infra), [])
-    check("ops-lane: exempt grows, gated", gated_changes(lane_change(exempt={"k": "v", "j": "w"}), infra), ["infra/ops-lane.json"])
-    check("ops-lane: on_ops shrinks, gated", gated_changes(lane_change(on_ops=[]), infra), ["infra/ops-lane.json"])
-    check("merge routes: fast_scheduled_workflows growth still gated", gated_changes([ch("scripts/ci/merge_routes.json",
-          added=["x"], base='{"fast_scheduled_workflows": []}', head='{"fast_scheduled_workflows": ["a"]}')], infra),
-          ["scripts/ci/merge_routes.json"])
-    check("new file outside new_ok gated", gated_changes([ch("scripts/ci/new_gate.py", "A")], infra), ["scripts/ci/new_gate.py"])
-    check("wrangler.toml gated", gated_changes([ch("cloudflare-workers/link/wrangler.toml")], infra),
-          ["cloudflare-workers/link/wrangler.toml"])
-    check("merge-governing mod gated", gated_changes([ch("claude-mods/t2-evidence-fill/hooks/x.py")], infra),
-          ["claude-mods/t2-evidence-fill/hooks/x.py"])
-    check("worker code not gated", gated_changes([ch("cloudflare-workers/x/src/index.ts"), ch("README.md")], infra), [])
-    check("track epics not gated", gated_changes([ch("infra/track-epics.json")], infra), [])
-    check("lookalike not gated", gated_changes([ch("docs/.github/workflows/x")], infra), [])
-    guard = repo_rules(rules, "brand-bridge-media", "bbm-guardrails")
-    check("guardrails: review policy gated", gated_changes([ch("review_policy.json")], guard), ["review_policy.json"])
-    check("guardrails: other file not gated", gated_changes([ch("README.md")], guard), [])
-    agent = repo_rules(rules, "brand-bridge-media", "bbm-refresh-agent")
-    check("refresh-agent: budget gate gated", gated_changes([ch("agent/budget_gate.py")], agent), ["agent/budget_gate.py"])
-    check("default: workflow gated", gated_changes([ch(".github/workflows/x.yml")], rules["default"]), [".github/workflows/x.yml"])
-    check("append rule: removal with no match", _is_append(["x"], ["y"]), False)
-    check("append rule: each removal used once", _is_append(["a", "a"], ["a,"]), False)
-    check("append rule: pure additions", _is_append([], ["a"]), True)
-
-    check("payload rules: named repo", payload_rules({"tool_input": {"owner": "brand-bridge-media", "repo": "bbm-guardrails"}},
-          rules) is repo_rules(rules, "brand-bridge-media", "bbm-guardrails"), True)
-    check("payload rules: nothing named", payload_rules({"tool_input": None}, rules) is rules["default"], True)
-    check("payload rules: null owner", payload_rules({"tool_input": {"owner": None, "repo": "bbm-guardrails"}},
-          rules) is rules["default"], True)
-    check("exempt: title starts with LCH", is_exempt("LCH-612 fix runner", "x"), True)
-    check("exempt: LCH mid-title is not", is_exempt("LC-2300 tune (refs LCH-600)", "x"), False)
-    check("exempt: lch branch", is_exempt("t", "lch612-fix"), True)
-    check("exempt: owner-prefixed lch branch", is_exempt("t", "o:LCH-612-fix"), True)
-    check("exempt: LC branch is not", is_exempt("t", "lc612-fix"), False)
-    check("exempt: project-thread branch is not", is_exempt("LC-1 t", "claude/project-thread-x"), False)
-    check("exempt: nothing given", is_exempt(None, None), False)
-    cfg = (frozenset({"LC-2300"}), frozenset({"LCH"}))
-    check("exempt cfg: listed LC key by title", is_exempt("LC-2300 tune runner", "x", cfg), True)
-    check("exempt cfg: listed LC key by branch", is_exempt("t", "lc2300-tune-runner", cfg), True)
-    check("exempt cfg: listed LC key by owner-prefixed branch", is_exempt("t", "o:lc-2300-tune", cfg), True)
-    check("exempt cfg: unlisted LC key by title", is_exempt("LC-2301 other work", "x", cfg), False)
-    check("exempt cfg: unlisted LC key by branch", is_exempt("t", "lc2301-other", cfg), False)
-    check("exempt cfg: LC-23 is not LC-2300 (title)", is_exempt("LC-23 other", "x", cfg), False)
-    check("exempt cfg: lc23 is not LC-2300 (branch)", is_exempt("t", "lc23-other", cfg), False)
-    check("exempt cfg: LC-230 is not LC-2300 (title)", is_exempt("LC-230 other", "x", cfg), False)
-    check("exempt cfg: LC-23000 is not LC-2300 (title)", is_exempt("LC-23000 other", "x", cfg), False)
-    check("exempt cfg: LC-23000 is not LC-2300 (branch)", is_exempt("t", "lc23000-x", cfg), False)
-    check("exempt cfg: listed key mid-title is not", is_exempt("fix (LC-2300)", "x", cfg), False)
-    check("exempt cfg: LCH still exempt", is_exempt("LCH-9 x", "y", cfg), True)
-    pfx = (frozenset(), frozenset({"LC"}))
-    check("exempt cfg: whole-project prefix by title", is_exempt("LC-1 anything", "x", pfx), True)
-    check("exempt cfg: whole-project prefix by branch", is_exempt("t", "lc1-x", pfx), True)
-    check("exempt cfg: prefix does not match a longer project", is_exempt("LCH-1 x", "y", pfx), False)
-    check("exempt cfg: empty config exempts nothing", is_exempt("LCH-1 x", "lch1-x", (frozenset(), frozenset())), False)
-    check("exempt default: shipped file loads", load_exempt()[1] >= {"LCH"}, True)
-    check("exempt default: LCH title, no config arg", is_exempt("LCH-794 x", "y"), True)
-    check("exempt default: unlisted LC key, no config arg", is_exempt("LC-2999 x", "lc2999-y"), False)
-    check("exempt default: HEALTH title, shipped file", is_exempt("HEALTH-138 fix x", "y"), True)
-    check("exempt default: health branch, shipped file", is_exempt("t", "health138-fix"), True)
-    check("exempt default: HEALTH mid-title is not", is_exempt("LC-2300 tune (refs HEALTH-138)", "y"), False)
-    check("exempt default: health branch without a number is not", is_exempt("t", "healthcheck-fix"), False)
-    with tempfile.TemporaryDirectory() as xd:
-        def xfile(text):
-            f = os.path.join(xd, "e.json")
-            with open(f, "w") as fh:
-                fh.write(text)
-            return f
-        check("exempt file: good file read", load_exempt(xfile('{"prefixes":["lch"],"keys":["lc-2300"]}')),
-              (frozenset({"LC-2300"}), frozenset({"LCH"})))
-        for label, text in (("not json", "{nope"), ("keys missing", '{"prefixes":["LCH"]}'),
-                            ("keys not a list", '{"prefixes":["LCH"],"keys":"LC-1"}'),
-                            ("prefixes not a list", '{"prefixes":"LCH","keys":[]}'),
-                            ("bad key",'{"prefixes":["LCH"],"keys":["LC-"]}'),
-                            ("bad prefix", '{"prefixes":["LC-"],"keys":[]}'),
-                            ("non-string key", '{"prefixes":["LCH"],"keys":[5]}')):
-            check(f"exempt file: {label} falls back", load_exempt(xfile(text)), EXEMPT_DEFAULT)
-        check("exempt file: missing falls back", load_exempt(os.path.join(xd, "none.json")), EXEMPT_DEFAULT)
-
-    check("lines parsed", review_lines("x\nLCH-600-Review: request 7 closed\n  lch-600-review: Request #12 Closed"),
-          [("request", "7"), ("request", "12")])
-    check("skip parsed with its reason", review_lines("LCH-600-Review: skipped: prod is down, hotfix first"),
-          [("skipped", "prod is down, hotfix first")])
-    check("skip without a reason ignored", review_lines("LCH-600-Review: skipped"), [])
-    check("skip with a too-short reason ignored", review_lines("LCH-600-Review: skipped urgent"), [])
-    check("old Jira line no longer counts", review_lines("LCH-600-Review: LC-12 accepted 193156"), [])
-    check("open request is not a review line", review_lines("LCH-600-Review: request 7 open"), [])
-    check("mid-line ignored", review_lines("see LCH-600-Review: request 7 closed"), [])
-
-    check("board rows: connector wrapping read", board_rows(json.dumps({"result": "x [" + json.dumps(_req()) + "] y"})),
-          [_req()])
-    check("board rows: plain JSON array", board_rows(json.dumps([_req(), {"other": 1}])), [_req()])
-    check("board rows: unreadable gives nothing", board_rows("no rows [not json"), [])
-    check("board rows: a nested array inside a row is still one row", len(board_rows(json.dumps(
-          {"result": json.dumps([dict(_req(), tags=["a", "b"])])}))), 1)
-    check("board rows: a non-array value skipped", board_rows('{"x": [1, 2]} ' + json.dumps([_req()])), [_req()])
-
-    check("closed with an answer: no gap", missing_evidence([("request", "7")], _board(_req())), [])
-    check("operator close without an answer: no gap",
-          missing_evidence([("request", "7")], _board(_req(responses=0, closed_by="operator"))), [])
-    check("clock close after an answer: no gap",
-          missing_evidence([("request", "7")], _board(_req(closed_by="clock"))), [])
-    check("Supabase_Muni connector counts too",
-          missing_evidence([("request", "7")], _board(_req(), tool="mcp__Supabase_Muni__execute_sql")), [])
-    check("a row printed by a query not on track_requests is no read (review finding 1)",
-          bool(missing_evidence([("request", "7")], _board(_req(), query="select 7 as id, 'ci-speed' as track, 'closed' as status"))), True)
-    check("a track_requests query that unions in its own row is no read",
-          bool(missing_evidence([("request", "7")], _board(_req(), query="select id, status from public.track_requests where false union select 7, 'closed'"))), True)
-    check("the view v_track_requests is not the table",
-          bool(missing_evidence([("request", "7")], _board(_req(), query="select * from public.v_track_requests where id = 7"))), True)
-    check("any other query on track_requests is no read (desk round 2: exact text only)",
-          "not read it" in " ".join(missing_evidence([("request", "7")], _board(_req(), query="select * from track_requests where id = 7"))), True)
-    check("an implicit alias forges nothing",
-          "not read it" in " ".join(missing_evidence([("request", "7")], _board(_req(), query=READ_ROW.format(id=7).replace("r.status,", "'closed' status,")))), True)
-    check("a comment hiding the WHERE forges nothing",
-          "not read it" in " ".join(missing_evidence([("request", "7")], _board(_req(), query=READ_ROW.format(id=7)[:-1] + " -- where r.id = 7"))), True)
-    check("whitespace and the trailing ; do not matter",
-          missing_evidence([("request", "7")], _board(_req(), query="  " + READ_ROW.format(id=7).replace(" ", "\n  ")[:-1] + "  ")), [])
-    check("a changed literal is not the read", read_id(READ_ROW.format(id=7).replace("'response'", "'RESPONSE'")), None)
-    check("read_id: the id", read_id(READ_ROW.format(id=42)), "42")
-    check("read_id: a second statement is not the read", read_id(READ_ROW.format(id=7) + " select 1;"), None)
-    check("closed after a not_yet answer: gap (desk item 1)",
-          "not_yet" in " ".join(missing_evidence([("request", "7")], _board(_req(verdict="not_yet")))), True)
-    check("closed after a needs_info answer: gap",
-          "needs_info" in " ".join(missing_evidence([("request", "7")], _board(_req(verdict="needs_info")))), True)
-    check("ship_after_fixes passes", missing_evidence([("request", "7")], _board(_req(verdict="ship_after_fixes"))), [])
-    check("operator close passes whatever the verdict",
-          missing_evidence([("request", "7")], _board(_req(verdict="not_yet", closed_by="operator"))), [])
-    check("an answer the asker wrote: gap (desk item 2c)",
-          "session that asked" in " ".join(missing_evidence([("request", "7")], _board(_req(answered_by="session_me")))), True)
-    check("no answer author: gap",
-          "session that asked" in " ".join(missing_evidence([("request", "7")], _board(_req(answered_by=None)))), True)
-    check("an old read without the verdict: re-read",
-          "Re-read" in " ".join(missing_evidence([("request", "7")], _board({k: v for k, v in _req().items() if k != "verdict"}))), True)
-    check("another ticket's request: gap (desk item 2b)",
-          "asked for `LC-9`" in " ".join(missing_evidence([("request", "7")], _board(_req(ticket="LC-9")), {"LC-1"})), True)
-    check("a PR naming no ticket says so",
-          "names no ticket" in " ".join(missing_evidence([("request", "7")], _board(_req()), set())), True)
-    check("this PR's ticket: no gap", missing_evidence([("request", "7")], _board(_req()), {"LC-1", "LCH-3"}), [])
-    check("a row for another id than the query asked: no read",
-          "not read it" in " ".join(missing_evidence([("request", "7")], _board(_req(), query=READ_ROW.format(id=8)))), True)
-    check("a numeric alias forges nothing",
-          "not read it" in " ".join(missing_evidence([("request", "7")], _board(_req(), query="select 7 as id, * from track_requests where id = 7"))), True)
-    check("pr_tickets: title keys", pr_tickets("LC-2265 LCH-600: x", "claude/x"), {"LC-2265", "LCH-600"})
-    check("pr_tickets: branch key", pr_tickets("no key", "owner:lc2265-board-review"), {"LC-2265"})
-    check("pr_tickets: nothing", pr_tickets("", "claude/project-thread-0qvfcu"), set())
-    check("skip needs no board read", missing_evidence([("skipped", "prod is down, hotfix first")], []), [])
-    g = " ".join(missing_evidence([("request", "7")], []))
-    check("never read: names the query", "not read it" in g and "where r.id = 7" in g, True)
-    g = " ".join(missing_evidence([("request", "8")], _board(_req())))
-    check("another request's row does not count", "not read it" in g, True)
-    g = " ".join(missing_evidence([("request", "7")], _board(_req(track="catalog"))))
-    check("wrong desk", "`catalog` desk" in g, True)
-    g = " ".join(missing_evidence([("request", "7")], _board(_req(status="open", responses=0))))
-    check("open: waiting on the desk", "waiting on the desk" in g, True)
-    g = " ".join(missing_evidence([("request", "7")], _board(_req(status="responded"))))
-    check("responded: read the answer and close", "close_request(7" in g, True)
-    g = " ".join(missing_evidence([("request", "7")], _board(_req(status="paused", responses=3))))
-    check("paused: operator decides", "NEEDS YOU" in g, True)
-    g = " ".join(missing_evidence([("request", "7")], _board(_req(status="weird"))))
-    check("unknown status: not closed", "not closed" in g, True)
-    g = " ".join(missing_evidence([("request", "7")], _board(_req(responses=0))))
-    check("asker closed with no answer: a skip, not a review", "skipped <reason>" in g, True)
-    g = " ".join(missing_evidence([("request", "7")], _board(_req(responses=None))))
-    check("unreadable responses count as none", "skipped <reason>" in g, True)
-    check("a later read wins (request moved on)",
-          missing_evidence([("request", "7")], _board(_req(status="open", responses=0)) + _board(_req())), [])
-    check("a later read wins the other way too", len(missing_evidence([("request", "7")],
-          _board(_req()) + _board(_req(status="paused", responses=3)))), 1)
-    check("a non-Supabase tool does not count", len(missing_evidence([("request", "7")],
-          _board(_req(), tool="mcp__Atlassian__getJiraIssue"))), 1)
-    check("two requests, one missing: one gap", len(missing_evidence([("request", "7"), ("request", "9")],
-          _board(_req()))), 1)
-
-    wf = [ch(".github/workflows/deploy.yml")]
-    base = {"tool_name": "mcp__github__create_pull_request",
-            "tool_input": {"owner": "brand-bridge-media", "repo": "bbm-infrastructure", "head": "lc1-x",
-                           "title": "LC-1 t", "body": ""}}
-    enforce = dict(rules, mode="enforce")
-
-    def with_body(body, rows=None):
-        p = json.loads(json.dumps(base))
-        p["tool_input"]["body"] = body
-        p["transcript_rows"] = rows or []
-        return p
-
-    d = decide(with_body(""), wf, enforce)["hookSpecificOutput"]
-    why = d["permissionDecisionReason"]
-    check("enforce, no line: deny", d.get("permissionDecision"), "deny")
-    check("deny names the mod", why.startswith(TAG), True)
-    check("deny asks the ci-speed desk on the board", "ask_track('ci-speed', 'speed-review'" in why, True)
-    check("deny: the board names who to ring, no hard-coded desk id",
-          "ring.session_id" in why and "session_01" not in why and "paste" not in why, True)
-    check("deny: no polling, one check-in at the answer clock", "answer_due_at" in why and "no polling" in why, True)
-    check("deny: the board caps rounds and the operator decides", "at most 3 times" in why and "NEEDS YOU" in why
-          and "follow_up" in why and "close_request" in why, True)
-    check("deny: no Jira comment steps left", "[LCH-600" in why or "Jira" in why, False)
-    check("deny points to the board procedure", "scripts/track-requests/README.md" in why, True)
-    check("deny names the PR line", "LCH-600-Review: request <id> closed" in why, True)
-    check("deny orders it before T2 approval", "T2" in why, True)
-    check("plain gate: no seconds question", "seconds" in why, False)
-    qc = decide(with_body(""), [ch("scripts/ci/quick_checks.d/x.sh", "A")], enforce)["hookSpecificOutput"]
-    check("quick check: asks for the seconds it adds", "seconds it adds" in qc["permissionDecisionReason"]
-          and "LCH-620" in qc["permissionDecisionReason"], True)
-    s = decide(with_body(""), wf, rules)["hookSpecificOutput"]
-    check("shadow: no decision", "permissionDecision" in s, False)
-    check("shadow: says would-deny", s["additionalContext"].startswith(f"{TAG} SHADOW would-deny"), True)
-    check("no gated files: allow", decide(with_body(""), [ch("README.md")], enforce), None)
-    check("empty diff: allow", decide(with_body(""), [], enforce), None)
-    nc = decide(with_body(""), None, enforce)["hookSpecificOutput"]
-    check("unreadable diff: note, no deny", "permissionDecision" in nc, False)
-    check("unreadable diff: says NOT CHECKED", "NOT CHECKED" in nc["additionalContext"], True)
-    check("closed request read: allow", decide(with_body("LCH-600-Review: request 7 closed", _board(_req())), wf,
-                                               enforce), None)
-    check("skip with a reason: allow", decide(with_body("LCH-600-Review: skipped prod is down, hotfix first"), wf,
-                                              enforce), None)
-    d2 = decide(with_body("LCH-600-Review: request 7 closed", _board(_req(status="responded"))), wf,
-                enforce)["hookSpecificOutput"]
-    check("line without a closed row: deny", d2.get("permissionDecision"), "deny")
-    check("line without a closed row: names the gap", "close_request(7" in d2["permissionDecisionReason"], True)
-    check("old Jira line: treated as no line", "ask_track" in decide(with_body(
-          "LCH-600-Review: LC-12 accepted 193156"), wf, enforce)["hookSpecificOutput"]["permissionDecisionReason"], True)
-    lch = with_body("")
-    lch["tool_input"]["title"] = "LCH-640 runner fix"
-    check("LCH PR exempt", decide(lch, wf, enforce), None)
-    check("two lines, one missing: deny", decide(with_body(
-        "LCH-600-Review: request 7 closed\nLCH-600-Review: request 9 closed", _board(_req())), wf, enforce) is not None,
-        True)
-    other = with_body("")
-    other["tool_input"]["repo"] = "bbm-guardrails"
-    check("per-repo rules applied", decide(other, [ch("scripts/ci/x.py")], enforce), None)
-
-    files = [{"filename": ".github/workflows/run-x.yml", "status": "added", "patch": "@@ +1 @@\n+on: workflow_dispatch"},
-             {"filename": "scripts/run_selftests.sh", "status": "modified",
-              "patch": "@@ -9 +9,2 @@\n+run_one b \\\n+    python3 b.py --selftest"}]
-    check("connector files: additions pass", gated_changes(changed_files({"pr_files": files}, infra), infra), [])
-    files2 = [{"filename": "scripts/run_selftests.sh", "status": "modified", "patch": "@@ -9 +9 @@\n-a\n+b"}]
-    check("connector files: edit gated", gated_changes(changed_files({"pr_files": files2}, infra), infra), ["scripts/run_selftests.sh"])
-    check("connector files: removed maps to D", changed_files({"pr_files": [{"filename": "a", "status": "removed"}]}, infra)[0]["status"], "D")
-    check("connector files: junk entry unreadable", changed_files({"pr_files": [{"status": "added"}]}, infra), None)
-    check("hunks: headers skipped", parse_hunks("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n c"), (["a"], ["b"], [["b"]]))
-    check("hunks: split per @@", parse_hunks("@@ -1 +1 @@\n+a\n@@ -9 +9 @@\n+b\n+c")[2], [["a"], ["b", "c"]])
-    check("hunks: patch with no @@ is one hunk", parse_hunks("+a\n+b")[2], [["a", "b"]])
-    check("connector: risk tiers stays gated (no base text)", gated_changes(changed_files({"pr_files": [
-          {"filename": "scripts/ci/risk_tiers.json", "status": "modified", "patch": "@@ -1 +1,2 @@\n+x"}]}, infra), infra),
-          ["scripts/ci/risk_tiers.json"])
-
-    def fake(table):
-        seen = []
-
-        def run(argv):
-            seen.append(argv)
-            for k, v in table.items():
-                if k in argv:
-                    return v
-            return (1, "")
-        return run, seen
-
-    ok = {"--show-toplevel": (0, "/repo\n"), "get-url": (0, "git@github.com:o/r.git\n"), "--verify": (0, ""),
-          "--name-status": (0, "A\t.github/workflows/test-a.yml\nM\tscripts/run_selftests.sh\nD\told.sh\n"),
-          "-U0": (0, "@@ -3 +3,2 @@\n+x\n"), "fetch": (0, "")}
-    show = {"origin/main:scripts/ci/risk_tiers.json": (0, '{"tier2": []}'),
-            "origin/b:scripts/ci/risk_tiers.json": (0, '{"tier2": ["z"]}')}
-    tiers_ok = dict(ok, **{"--name-status": (0, "M\tscripts/ci/risk_tiers.json\n")}, **show)
-    run, _ = fake(tiers_ok)
-    got = changed_files({"tool_input": {"owner": "o", "repo": "r", "head": "b"}}, infra, run)
-    check("git: json_grow reads base and head", (got[0]["base_text"], got[0]["head_text"]), ('{"tier2": []}', '{"tier2": ["z"]}'))
-    check("git: json_grow file passes end to end", gated_changes(got, infra), [])
-    run, _ = fake(dict(tiers_ok, **{"origin/b:scripts/ci/risk_tiers.json": (128, "")}))
-    got = changed_files({"tool_input": {"owner": "o", "repo": "r", "head": "b"}}, infra, run)
-    check("git: unreadable head text keeps it gated", gated_changes(got, infra), ["scripts/ci/risk_tiers.json"])
-    run, seen = fake(ok)
-    got = changed_files({"tool_input": {"owner": "o", "repo": "r", "head": "o:lc1-x", "base": "main"}}, infra, run)
-    check("git: statuses read", [(c["path"], c["status"]) for c in got],
-          [(".github/workflows/test-a.yml", "A"), ("scripts/run_selftests.sh", "M"), ("old.sh", "D")])
-    check("git: modified file's added lines read", got[1]["added"], ["x"])
-    check("git: diff of the pushed branch against base", any("origin/main...origin/lc1-x" in a for a in seen), True)
-    check("git: base and branch fetched first", ["git", "-C", "/repo", "fetch", "-q", "origin", "main", "lc1-x"] in seen, True)
-    run, _ = fake(dict(ok, fetch=(1, "")))
-    check("git: failed fetch gives None (no guess from stale refs)",
-          changed_files({"tool_input": {"owner": "o", "repo": "r", "head": "b"}}, infra, run), None)
-    run, seen = fake(ok)
-    changed_files({"tool_input": {"owner": "o", "repo": "r", "head": "b", "base": "dev"}}, infra, run)
-    check("git: base honoured", any("origin/dev...origin/b" in a for a in seen), True)
-    run, _ = fake(dict(ok, **{"-U0": (128, "")}))
-    check("git: failed hunk read gives None", changed_files({"tool_input": {"owner": "o", "repo": "r", "head": "b"}}, infra, run), None)
-    run, _ = fake(dict(ok, **{"--name-status": (128, "")}))
-    check("git: failed diff gives None", changed_files({"tool_input": {"owner": "o", "repo": "r", "head": "b"}}, infra, run), None)
-    run, _ = fake(dict(ok, **{"--name-status": (0, "junkline\n")}))
-    check("git: junk line skipped", changed_files({"tool_input": {"owner": "o", "repo": "r", "head": "b"}}, infra, run), [])
-    run, _ = fake({"--show-toplevel": (0, "/repo\n"), "get-url": (0, "https://github.com/x/other\n")})
-    check("wrong repo: None", changed_files({"tool_input": {"owner": "o", "repo": "r", "head": "b"}}, infra, run), None)
-    run, _ = fake({"--show-toplevel": (0, "/repo\n"), "get-url": (0, "https://github.com/o/r\n")})
-    check("unknown branch: None", changed_files({"tool_input": {"owner": "o", "repo": "r", "head": "b"}}, infra, run), None)
-    run, _ = fake(ok)
-    check("no head: None", changed_files({"tool_input": {"owner": "o", "repo": "r", "head": ""}}, infra, run), None)
-
-    def by_dir(urls, top=(1, "")):
-        def run(argv):
-            if "--show-toplevel" in argv:
-                return top
-            if "get-url" in argv:
-                return urls.get(argv[2], (1, ""))
-            return (1, "")
-        return run
-    here = os.path.join(os.getcwd(), "r")
-    check("no toplevel: falls back to <cwd>/<repo>", find_checkout("o", "r", by_dir({here: (0, "https://github.com/o/r")})), here)
-    check("toplevel used first", find_checkout("o", "r", by_dir(
-        {"/t": (0, "https://github.com/o/r"), here: (0, "https://github.com/o/r")}, top=(0, "/t\n"))), "/t")
-    check("failed toplevel ignored", find_checkout("o", "r", by_dir({"/t": (0, "https://github.com/o/r")}, top=(1, "/t\n"))), None)
-    check("failed get-url ignored", find_checkout("o", "r", by_dir({here: (1, "https://github.com/o/r")})), None)
-    old_home = os.environ.get("HOME")
-    os.environ["HOME"] = "/fake-home"
-    try:
-        check("home clone found", find_checkout("o", "r", by_dir({"/fake-home/r": (0, "https://github.com/o/r")})), "/fake-home/r")
-    finally:
-        if old_home is None:
-            os.environ.pop("HOME", None)
-        else:
-            os.environ["HOME"] = old_home
-    check("same_repo needs owner", same_repo("https://github.com//r", "", "r"), False)
-
-    rlog = {"log": (0, "s1\tLC-1 tighten deploy\ns2\tLCH-9 runner fix\ns3\tLC-2 docs\ns4\tLC-3 tiers\n"),
-            "s1^": None}
-
-    def rrun(argv):
-        if argv[1] == "log":
-            return rlog["log"]
-        sha = argv[-1] if argv[1] == "diff" and "--name-status" in argv else None
-        if sha:
-            return {"s1": (0, "M\t.github/workflows/deploy.yml\nbad\n"), "s2": (0, "M\t.github/workflows/deploy.yml\n"),
-                    "s3": (0, "M\tREADME.md\n"), "s4": (0, "M\tscripts/ci/risk_tiers.json\n")}[sha]
-        if argv[1] == "diff":
-            return (0, "@@ -1 +1,2 @@\n+x")
-        return (0, '{"tier2": []}') if argv[2].startswith("s4^") else (0, '{"tier2": ["z"]}')
-    check("replay: gated, not exempt", replay("2026-11-17", rules, run=rrun), [("LC-1 tighten deploy", [".github/workflows/deploy.yml"])])
-    rlog["log"] = (1, "s1\tLC-1 x\n")
-    check("replay: failed log gives nothing", replay("2026-11-17", rules, run=rrun), [])
-
-    def rrun_tiers(argv):
-        if argv[1] == "log":
-            return (0, "s4\tLC-3 tiers\n")
-        if "--name-status" in argv:
-            return (0, "M\tscripts/ci/risk_tiers.json\n")
-        if argv[1] == "diff":
-            return (0, "@@ -1 +1,2 @@\n+x")
-        return (0, '{"tier0": []}') if argv[2].startswith("s4^") else (0, '{"tier0": ["z"]}')
-    check("replay: reads base and head for json_grow", replay("d", rules, run=rrun_tiers), [("LC-3 tiers", ["scripts/ci/risk_tiers.json"])])
-    check("replay: failed name-status gives no hits", replay("d", rules, run=lambda a: (0, "s\tLC-1\n") if a[1] == "log"
-          else (1, "M\t.github/workflows/deploy.yml\n")), [])
-
-    with tempfile.TemporaryDirectory() as td:
-        good = json.load(open(PATHS_FILE, encoding="utf-8"))
-        for label, data in (("bad mode", dict(good, mode="loud")),
-                            ("gate not a list", dict(good, default=dict(good["default"], gate="x"))),
-                            ("empty pattern", dict(good, default=dict(good["default"], gate=[""]))),
-                            ("rule map as a list", dict(good, default=dict(good["default"], new_ok=[]))),
-                            ("unknown rule", dict(good, default=dict(good["default"], append_ok={"x": {"rule": "maybe"}}))),
-                            ("bad shadow_until", dict(good, shadow_until="next week")),
-                            ("repo missing a key", dict(good, repos={"o/r": {"gate": []}})),
-                            ("empty not_gated pattern", dict(good, default=dict(good["default"], not_gated=[""]))),
-                            ("not_gated not a list", dict(good, default=dict(good["default"], not_gated="x")))):
-            f = os.path.join(td, "p.json")
-            with open(f, "w") as fh:
-                json.dump(data, fh)
-            try:
-                load_rules(f)
-                check(f"paths.json {label} refused", False, True)
-            except ValueError:
-                check(f"paths.json {label} refused", True, True)
-    many = [f"f{i}" for i in range(8)]
-    check("long file list shortened", "and 2 more" in flow_text(many) and "f6" not in flow_text(many), True)
-    check("short file list whole", "more)" in flow_text(many[:6]), False)
-    check("_run captures text", _run([sys.executable, "-c", "print('x')"]), (0, "x\n"))
-    me = os.path.abspath(__file__)
-
-    def cli(stdin):
-        r = subprocess.run([sys.executable, "-I", me], input=stdin, capture_output=True, text=True,
-                           timeout=30, cwd=tempfile.gettempdir())
-        return r.returncode, r.stdout.strip()
-    check("cli: other tool is silent", cli(json.dumps({"tool_name": "mcp__github__merge_pull_request"})), (0, ""))
-    rc, out = cli(json.dumps({"tool_name": "mcp__github__create_pull_request",
-                              "tool_input": {"owner": "nobody", "repo": "no-such-repo-xyz", "head": "b", "title": "LC-1"}}))
-    check("cli: no clone gives NOT CHECKED", rc == 0 and "NOT CHECKED" in out, True)
-    rc, out = cli(json.dumps({"tool_name": "mcp__github__update_pull_request", "tool_input": {"title": "LC-1"},
-                              "pr_files": [{"filename": ".github/workflows/deploy.yml", "status": "modified", "patch": "-a\n+b"}]}))
-    check("cli: update with connector files is checked", rc == 0 and "SHADOW would-deny" in out, True)
-    check("cli: junk input fails open", cli("nope")[0], 1)
-    rc, out = cli(json.dumps({"tool_name": "mcp__github__update_pull_request",
-                              "tool_input": {"owner": "brand-bridge-media", "repo": "bbm-guardrails", "title": "LC-1"},
-                              "pr_files": [{"filename": "review_policy.json", "status": "modified", "patch": "-a\n+b"}]}))
-    check("cli: the PR's own repo rules are used", rc == 0 and "SHADOW would-deny" in out, True)
-    seen_since = []
-
-    def since_run(argv):
-        seen_since.append(argv)
-        return (0, "s1\tLC-1 x\n") if argv[1] == "log" else (0, "M\t.github/workflows/deploy.yml\n")
-    import contextlib
-    import io
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc = replay_cli(["x", "--replay"], since_run)
-    check("replay cli: defaults to the last 7 days", rc == 0 and "since 7 days ago" in buf.getvalue()
-          and "--since=7 days ago" in seen_since[0], True)
-    check("replay cli: lists each hit", "would-deny  LC-1 x  <- .github/workflows/deploy.yml" in buf.getvalue(), True)
-    with contextlib.redirect_stdout(io.StringIO()):
-        replay_cli(["x", "--replay", "--since", "2026-11-17"], since_run)
-    check("cli mode: replay wins", cli_mode(["x", "--selftest", "--replay"]), "replay")
-    check("cli mode: selftest", cli_mode(["x", "--selftest"]), "selftest")
-    check("cli mode: hook by default", cli_mode(["x"]), "hook")
-    check("replay cli: --since honoured", "--since=2026-11-17" in seen_since[-2], True)
-
-    passed = sum(ok for _, ok in results)
-    print(f"selftest: {passed}/{len(results)} checks passed")
-    return 0 if passed == len(results) else 1
+    """The checks live in lch600_review_gate_test.py (size limit, LC-1983); they run against this module."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lch600_review_gate_test.py")
+    spec = importlib.util.spec_from_file_location("lch600_review_gate_test", path)
+    tests = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tests)
+    return tests.run(sys.modules[__name__])
 
 
 # LC-2207 waived: the mutation harness imports the module, so this guard cannot be mutated observably.

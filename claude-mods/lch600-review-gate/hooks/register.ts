@@ -31,6 +31,7 @@ const EDIT = /^(Write|Edit|MultiEdit|NotebookEdit)$/
 // paths.json. Over-matching is fine (plan_stage.py decides); a gate pattern outside this list would be missed,
 // so the test pins every pattern in paths.json against it.
 export const MAYBE_GATED = /(^|\/)(\.github\/|\.trunk\/|\.mergify\.yml$|scripts\/ci\/|scripts\/run_selftests\.sh$|scripts\/quality\/|infra\/|wrangler\.toml$|supabase\/(config\.toml|github_schedules\.json)$|\.claude\/settings\.json$|claude-mods\/|review_policy\.json$|REVIEWER-CHARTER\.md$|budget_gate\.py$)/
+export const GH_PR = /\bgh\b[^\n]*\bapi\b[^\n]*pulls/
 const MAX_ROWS = 200
 const MAX_TEXT = 100_000
 const rows = atom({ plugin: 'lch600-review-gate', key: 'rows' } as const, [] as Row[])
@@ -175,6 +176,18 @@ export const register: Register = on => {
     shadowToast($, v)
     return preToolUse($, v) ?? next(e)
   // Fail open: a bug in the mod must never stop a tool call or a turn (runCheck already fails open).
+  }).catch(($, e, next) => next(e))
+
+  // LC-2209: the GitHub MCP server is retired for the org, so sessions open PRs and leave draft with `gh api` through
+  // Bash. GH_PR is a cheap pre-filter so ordinary commands never start Python; the check parses the command itself
+  // and answers nothing for a `gh api` call that is not a PR create or ready_for_review (a GET, a PATCH, an issue).
+  // `gh pr create` / `gh pr ready` are not matched: they need GraphQL, which is refused in these sessions. The CI step
+  // (quick: lch600_review) judges every PR body whatever opened it, so those routes lose only the early warning.
+  on('classic.PreToolUse', { tool: /^Bash$/ }, async ($, e, next) => {
+    if (!GH_PR.test(String((e as any).command ?? ''))) return next(e)
+    const v = await runCheck($, 'lch600-review-gate.py', { ...toolPayload(e as any), transcript_rows: (await recorded($)).list })
+    shadowToast($, v)
+    return preToolUse($, v) ?? next(e)
   }).catch(($, e, next) => next(e))
 
   on('classic.PreToolUse', { tool: /^mcp__(github|GitHub_Custom)__update_pull_request$/ }, async ($, e, next) => {
