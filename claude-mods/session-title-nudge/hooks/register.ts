@@ -5,7 +5,7 @@ import { blockReason, contextOf, decisionOf, parseOut, resultText, runArgs, toas
 
 // Why (LCH-528, operator preference: name chats by ticket): a hook cannot read the title, so it puts
 // the rule in front of the model at the two moments it matters: the start, and the moment a ticket
-// key first exists (a new bbm-health-issues issue since LC-2141). Text and tests: ./session-title-nudge.py.
+// key first exists (a new bbm-work, bbm-health-issues or bbm issue; keys WORK/HEALTH/BBM, bbm-work #2911). Text and tests: ./session-title-nudge.py.
 // --- $ helpers. They live in this file because the plugin validator follows $ only into functions
 // declared in the hook's own file (claude-code 2.1.292); ./py.ts stays pure.
 async function runCheck($: any, script: string, payload: unknown): Promise<HookOut | undefined> {
@@ -42,11 +42,11 @@ export const register: Register = on => {
     return note ? { ...ran, additionalContext: [...(ran.additionalContext ?? []), note] } : ran
   }).catch(($, e, next) => next(e))
 
-  // LC-2141: a new infrastructure issue (GitHub MCP issue_write create, or a gh api POST) on bbm-health-issues.
+  // bbm-work #2911: a new issue (GitHub MCP issue_write create, or a gh api POST) on bbm-work, bbm-health-issues or bbm.
   // Bash is prefiltered here so ordinary shell commands never start the Python check.
   on('tool.call', { tool: /^(Bash|mcp__(github|GitHub\w*)__issue_write)$/i }, async ($, e, next) => {
     const { tool = '', tool_use_id: _id, ...input } = e as any
-    if (tool === 'Bash' && !/bbm-health-issues\/issues/.test(String(input.command ?? ''))) return next(e)
+    if (tool === 'Bash' && !/brand-bridge-media\/(bbm-work|bbm-health-issues|bbm)\/issues/.test(String(input.command ?? ''))) return next(e)
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError) return ran
     const note = contextOf(await runCheck($, 'session-title-nudge.py',

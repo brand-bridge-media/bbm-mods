@@ -1,6 +1,6 @@
 {
   "name": "session-title-nudge",
-  "version": "0.2.1797807962",
+  "version": "0.2.1797878062",
   "description": "Puts the session-naming convention (`<TICKET> \u2014 <summary>`) in front of the model at session start, and a rename reminder when createJiraIssue mints a key.",
   "author": {
     "name": "Brand Bridge Media"

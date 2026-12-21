@@ -4,16 +4,17 @@
 WHAT IT DOES.
   * SessionStart: injects the naming convention, so the first thing a session
     knows is to title itself `<TICKET> — <3-6 word summary>`.
-  * PostToolUse on a new infrastructure issue (GitHub MCP issue_write method create,
-    or a `gh api` POST, on brand-bridge-media/bbm-health-issues): when the issue is born
-    mid-session, injects "if this session is still <PROJ>-TBD, rename it to HEALTH-<n> — ...".
-    LC-2141 (2026-12-20): Jira is read-only, so the createJiraIssue trigger is gone. A bbm-work
-    issue gets no nudge until the operator's naming line gives bbm-work issues a form (bbm-work #2911).
+  * PostToolUse on a new issue (GitHub MCP issue_write method create, or a `gh api` POST,
+    on brand-bridge-media/bbm-work, bbm-health-issues or bbm): when the issue is born
+    mid-session, injects "if this session is still <desk>-TBD, rename it to <KEY>-<n> — ...".
+    bbm-work #2911 (2026-12-21): Jira is retired and the operator's naming line now gives every
+    issue repo a key: WORK-<n> (bbm-work), HEALTH-<n> (bbm-health-issues), BBM-<n> (bbm).
+    Untracked is <track desk>-TBD; no project is NOTRACK.
 
 WHY A NUDGE, NOT A BAND. A hook cannot read the session's current title (no MCP
 client, LC-1017), so it cannot tell a misnamed session from a well-named one. It can
 put the rule in front of the model at the two moments it matters: the start, and
-the moment the ticket key first exists. Operator preference: an untracked session is named <PROJ>-TBD,
+the moment the ticket key first exists. Operator preference: an untracked session is named <desk>-TBD,
 renamed once the ticket exists.
 
 Self-test: python3 session-title-nudge.py --selftest
@@ -24,25 +25,31 @@ import json
 import re
 import sys
 
-HEALTH_URL = re.compile(r'github\.com/brand-bridge-media/bbm-health-issues/issues/(\d+)')
-HEALTH_POST = re.compile(r'\bgh\s+api\b[^\n|;&]*repos/brand-bridge-media/bbm-health-issues/issues(?=[\s\'"]|$)')
+# Why a table: the operator's naming line (bbm-work #2911) gives each issue repo one key prefix.
+KEYS = {"bbm-work": "WORK", "bbm-health-issues": "HEALTH", "bbm": "BBM"}
+_REPOS = "|".join(re.escape(r) for r in sorted(KEYS, key=len, reverse=True))
+ISSUE_URL = re.compile(r'github\.com/brand-bridge-media/(' + _REPOS + r')/issues/(\d+)')
+ISSUE_POST = re.compile(r'\bgh\s+api\b[^\n|;&]*repos/brand-bridge-media/(' + _REPOS + r')/issues(?=[\s\'"]|$)')
 GITHUB_MCP = re.compile(r'^mcp__(github|GitHub\w*)__issue_write$', re.I)
 
 
-def _creates_health_issue(tool: str, tool_input: dict) -> bool:
+def _created_repo(tool: str, tool_input: dict) -> str | None:
+    """The repo a new issue is being created in, when it is one of KEYS; else None."""
     if GITHUB_MCP.match(tool):
-        return (str(tool_input.get("method") or "").lower() == "create"
-                and str(tool_input.get("owner") or "").lower() == "brand-bridge-media"
-                and str(tool_input.get("repo") or "").lower() == "bbm-health-issues")
+        repo = str(tool_input.get("repo") or "").lower()
+        if (str(tool_input.get("method") or "").lower() == "create"
+                and str(tool_input.get("owner") or "").lower() == "brand-bridge-media" and repo in KEYS):
+            return repo
+        return None
     if tool == "Bash":
-        return bool(HEALTH_POST.search(str(tool_input.get("command") or "")))
-    return False
+        m = ISSUE_POST.search(str(tool_input.get("command") or ""))
+        return m.group(1) if m else None
+    return None
 
-START = ("[mod:session-title-nudge] Name this session by its ticket: `<TICKET> — <3-6 word "
-         "summary>` (LC / BBM; the ticket most of the work serves) via set_session_title. "
-         "Infrastructure issues live in brand-bridge-media/bbm-health-issues, not Jira: name those "
-         "`HEALTH-<issue#> — …`. Untracked: `<PROJ>-TBD — …`, renamed once the ticket exists. "
-         "No project: `NOJIRA — …`.")
+START = ("[mod:session-title-nudge] Name this session by its issue: `<KEY> — <3-6 word summary>` "
+         "(the issue most of the work serves) via set_session_title. KEY is `WORK-<issue#>` for "
+         "brand-bridge-media/bbm-work, `HEALTH-<issue#>` for bbm-health-issues, `BBM-<issue#>` for bbm. "
+         "Untracked: `<track desk>-TBD — …`, renamed once the issue exists. No project: `NOTRACK — …`.")
 
 
 def evaluate(payload: dict) -> tuple[str, str] | None:
@@ -51,15 +58,17 @@ def evaluate(payload: dict) -> tuple[str, str] | None:
         return "SessionStart", START
     tool = str(payload.get("tool_name") or "")
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-    if event == "PostToolUse" and _creates_health_issue(tool, tool_input):
+    repo = _created_repo(tool, tool_input) if event == "PostToolUse" else None
+    if repo:
         resp = payload.get("tool_response")
         text = resp if isinstance(resp, str) else json.dumps(resp, default=str)
-        m = HEALTH_URL.search(text)
+        # The URL must be in the repo the call created in, so a linked URL elsewhere never names it.
+        m = next((x for x in ISSUE_URL.finditer(text) if x.group(1) == repo), None)
         if m:
-            key = f"HEALTH-{m.group(1)}"
+            key = f"{KEYS[repo]}-{m.group(2)}"
             return "PostToolUse", (
                 f"[mod:session-title-nudge] {key} now exists. If this session's title is "
-                f"still `<PROJ>-TBD — …` and {key} is the issue most of the work serves, "
+                f"still `<desk>-TBD — …` and {key} is the issue most of the work serves, "
                 f"rename it to `{key} — <same summary>` with set_session_title.")
     return None
 
@@ -76,9 +85,10 @@ def _selftest() -> int:
 
     r = evaluate({"hook_event_name": "SessionStart"})
     ck(r and r[0] == "SessionStart" and "-TBD" in r[1], "SessionStart injects the convention")
-    # LCH-794: the project list is LC / BBM plus HEALTH-<issue#>; LCH and LCC are no longer suggested.
-    ck(r and "(LC / BBM;" in r[1] and "`HEALTH-<issue#> — …`" in r[1] and "bbm-health-issues" in r[1], "LCH-794: the list names LC / BBM and HEALTH-<issue#>")
-    ck(r and "LCH" not in r[1] and "LCC" not in r[1], "LCH-794: LCH and LCC are dropped from the suggested list")
+    # bbm-work #2911: keys are WORK / HEALTH / BBM; no Jira project key is suggested.
+    ck(r and "`WORK-<issue#>`" in r[1] and "`HEALTH-<issue#>`" in r[1] and "`BBM-<issue#>`" in r[1], "#2911: names WORK, HEALTH and BBM keys")
+    ck(r and "NOTRACK" in r[1] and "NOJIRA" not in r[1] and "Jira" not in r[1], "#2911: no-project form is NOTRACK, Jira gone")
+    ck(r and "LC /" not in r[1] and "LCH" not in r[1] and "LCC" not in r[1], "#2911: Jira project keys are not suggested")
     H = "mcp__GitHub_Custom__issue_write"
     url = "https://github.com/brand-bridge-media/bbm-health-issues/issues/42"
     mk = {"method": "create", "owner": "brand-bridge-media", "repo": "bbm-health-issues", "title": "t"}
@@ -90,7 +100,16 @@ def _selftest() -> int:
     ck(r and "HEALTH-42" in r[1], "escaped string response is read")
     ck(post(H, mk, "error") is None, "no issue URL in result -> silent")
     ck(post(H, {**mk, "method": "update", "issue_number": 42}, {"html_url": url}) is None, "an update is not a birth")
-    ck(post(H, {**mk, "repo": "bbm-work"}, {"html_url": url}) is None, "bbm-work has no naming form yet (#2911)")
+    wurl = "https://github.com/brand-bridge-media/bbm-work/issues/2911"
+    r = post(H, {**mk, "repo": "bbm-work"}, {"html_url": wurl})
+    ck(r and "WORK-2911 now exists" in r[1] and "`WORK-2911 — <same summary>`" in r[1], "#2911: bbm-work create names WORK-<n>")
+    r = post(H, {**mk, "repo": "bbm"}, {"html_url": "https://github.com/brand-bridge-media/bbm/issues/7"})
+    ck(r and "BBM-7 now exists" in r[1], "#2911: bbm create names BBM-<n>")
+    ck(post(H, {**mk, "repo": "bbm-work"}, {"html_url": url}) is None, "a URL from another repo never names the new issue")
+    ck(post(H, {**mk, "repo": "bbm-content"}, {"html_url": "https://github.com/brand-bridge-media/bbm-content/issues/3"}) is None, "a repo without a key is ignored")
+    ck(post("Bash", {"command": "gh api repos/brand-bridge-media/bbm-work/issues -f title=x"}, wurl) is not None, "gh api POST of a bbm-work issue nudges")
+    ck(post("Bash", {"command": "gh api repos/brand-bridge-media/bbm-workshop/issues -f title=x"},
+            "https://github.com/brand-bridge-media/bbm-workshop/issues/1") is None, "a longer repo name is not bbm-work")
     ck(post(H, {**mk, "owner": "someone"}, {"html_url": url}) is None, "another owner is ignored")
     ck(post("mcp__github__issue_write", mk, {"html_url": url}) is not None, "the github connector matches too")
     ck(post("mcp__Atlassian__createJiraIssue", {}, {"key": "LCH-528", "self": url}) is None, "LC-2141: Jira creation no longer nudges, even with a health URL in the result")
@@ -109,7 +128,7 @@ def _selftest() -> int:
                                    capture_output=True, text=True)
     p = run(json.dumps({"hook_event_name": "SessionStart"}))
     out = json.loads(p.stdout)["hookSpecificOutput"]
-    ck(p.returncode == 0 and out["hookEventName"] == "SessionStart" and "TICKET" in out["additionalContext"],
+    ck(p.returncode == 0 and out["hookEventName"] == "SessionStart" and "<KEY>" in out["additionalContext"],
        "main(): SessionStart emits additionalContext")
     p = run("{x")
     ck(p.returncode == 1 and p.stdout == "", "main(): junk fails open and visible")

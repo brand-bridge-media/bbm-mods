@@ -48,6 +48,14 @@ test('a shell command that does not name bbm-health-issues never starts the chec
   expect(w.runs.length).toBe(1)
 })
 
+test('#2911: a bbm-work issue create in the shell reaches the check', async ($: any, on: any) => {
+  const w = world(on)
+  await $.tool.call({ tool: 'Bash', command: 'gh api repos/brand-bridge-media/bbm-work/issues -f title=x' } as any)
+  expect(w.runs.length).toBe(1)
+  await $.tool.call({ tool: 'Bash', command: 'gh api repos/brand-bridge-media/bbm-content/issues -f title=x' } as any)
+  expect(w.runs.length).toBe(1)
+})
+
 test('LC-2141: a Jira create no longer reaches the check', async ($: any, on: any) => {
   const w = world(on)
   await $.tool.call({ tool: 'mcp__Atlassian__createJiraIssue', cloudId: 'c', projectKey: 'LCH' } as any)
