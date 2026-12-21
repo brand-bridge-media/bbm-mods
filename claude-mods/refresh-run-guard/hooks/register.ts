@@ -567,8 +567,8 @@ const STAGING_NOTE =
 //    id (never a name), with plain item ids and no locale list; anything else keeps the old deny;
 //  * only items whose staged fields THIS session read from Webflow after its last Webflow write, and (Products)
 //    whose Supabase context it read with CONTEXT_SQL below, exactly; and
-//  * only when hooks/catalog_publish.py gives every item PASS (product_readiness with no gaps and a price
-//    verified under 24 h; Brands: required fields, alt text that is not the bare name). NOT CHECKED blocks.
+//  * only when hooks/catalog_publish.py gives every item PASS (product_readiness with no gaps and a readable
+//    price_verified_at, whose age never blocks, bbm-work#2894; Brands: required fields, alt text that is not the bare name). NOT CHECKED blocks.
 // A hook has no credentials (LC-1017), so the evidence is what the session read, the same trust the
 // lch600-review-gate board read uses. The mod cannot tell which project a session is in: any session that
 // produces the evidence may publish these two collections.

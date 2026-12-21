@@ -16,7 +16,9 @@ receipt is PASS. NOT CHECKED never counts as a pass.
   Products  the item's staged fieldData, as THIS session read it from Webflow after its last
             write, passes webflow/bulk-operations/_shared/product_readiness.py product_gaps()
             with the Supabase context (review, sale, family) from the canonical read below,
-            and products.price_verified_at is under 24 hours old.
+            and products.price_verified_at is a readable time that is not in the future. Its AGE is
+            reported, never a hold (bbm-work#2894, operator decision 2026-12-20: the daily price job
+            keeps card prices current, so a publish does not wait for a fresh one).
   Brands    the staged fieldData has name, brand-url, full-size-image and full-size-image-alt-text,
             the alt text is not the bare brand name; brand-logo set needs its own alt text (not
             the name); discount-available on is judged by the article audit's own
@@ -46,7 +48,9 @@ PRODUCTS = "65fa33419d90d967c68a0963"
 BRANDS = "65fa33419d90d967c68a0965"
 CATALOG = {PRODUCTS: "Products", BRANDS: "Brands"}
 READ_MAX_AGE_MS = 60 * 60 * 1000          # a staged read older than this may not be what goes live
-PRICE_MAX_AGE_MS = 24 * 60 * 60 * 1000    # the operator's rule: price verified under 24 h ago
+# Past this age the PASS receipt adds a note; it no longer blocks (bbm-work#2894). Keep the NAME:
+# .claude/hooks/webflow-publish-gate.py recognises the real checker by this constant.
+PRICE_MAX_AGE_MS = 24 * 60 * 60 * 1000
 CLOCK_SKEW_MS = 5 * 60 * 1000             # a verified-at in the future beyond this is wrong data
 MAX_ITEMS = 100                           # Webflow's own per-call publish limit
 READINESS_REL = os.path.join("webflow", "bulk-operations", "_shared")
@@ -202,7 +206,7 @@ def product_verdict(pr, fd: dict, row: Optional[dict], now_ms: float, dead: Any 
     ctx = pr.context_from_rows(product, line, card)
     gaps = pr.product_gaps(fd, ctx)
     # LCH-370 (operator decision 2026-11-25): a proven-dead product goes out with its link cleared. Only the
-    # "product-link is empty" gap is dropped (a raw URL stays a gap), and the 24 h price rule is waived because
+    # "product-link is empty" gap is dropped (a raw URL stays a gap), and the price stamp is not read because
     # a product that no longer exists cannot have its price re-verified. Every other gap still blocks.
     if _blank(fd.get("product-link")) and dead_link_proven(dead, now_ms):
         rest = [g for g in gaps if not (g.field == "product-link" and g.code == "missing")]
@@ -224,10 +228,10 @@ def product_verdict(pr, fd: dict, row: Optional[dict], now_ms: float, dead: Any 
     age = now_ms - at
     if age < -CLOCK_SKEW_MS:
         return BLOCK, f"products.price_verified_at is in the future ({row.get('price_verified_at')})"
+    why = f"product_readiness: no gaps; price verified {max(age, 0) / 3_600_000:.1f} h ago"
     if age > PRICE_MAX_AGE_MS:
-        return BLOCK, (f"price verified {age / 3_600_000:.1f} h ago, over the 24 h limit "
-                       "(request a refresh through the Catalog & Prices price queue)")
-    return PASS, f"product_readiness: no gaps; price verified {max(age, 0) / 3_600_000:.1f} h ago"
+        why += " (over 24 h: information only, the daily price job covers it, bbm-work#2894)"
+    return PASS, why
 
 
 def decide(payload: dict, roots: Optional[list[str]] = None) -> dict:
@@ -367,10 +371,20 @@ def _selftest() -> int:  # noqa: C901 — a flat list of small assertions
         ck(r["allow"] is True and r["receipts"][0]["verdict"] == PASS, f"a ready product with a fresh price passes: {r}")
         ck("no gaps" in r["receipts"][0]["reason"], "the PASS receipt says why")
 
-        r = run([P], seenP(pfd()), ctxP(prow(price_verified_at=iso(NOW - PRICE_MAX_AGE_MS - 60_000))))
-        ck(r["allow"] is False and "over the 24 h limit" in r["receipts"][0]["reason"], "a price verified 24h+ ago blocks")
+        # bbm-work#2894: the price AGE never holds a publish; it is only noted on the receipt.
+        for days in (1, 9, 90):
+            old = ctxP(prow(price_verified_at=iso(NOW - days * PRICE_MAX_AGE_MS - 60_000)))
+            r = run([P], seenP(pfd()), old)
+            ck(r["allow"] is True and r["receipts"][0]["verdict"] == PASS
+               and "information only" in r["receipts"][0]["reason"], f"a price verified {days}d+ ago passes with a note: {r}")
+            # ...and an old price opens nothing else: the other checks still block the same item.
+            for field, bad in (("price", ""), ("alt-text-for-feature-image", "Albany Sofa"), ("product-link", None)):
+                r = run([P], seenP(pfd(**{field: bad})), old)
+                ck(r["allow"] is False and field in r["receipts"][0]["reason"], f"old price, {field}={bad!r} still blocks")
+            r = run([P], seenP(pfd(), isArchived=True), old)
+            ck(r["allow"] is False, "old price, archived item still blocks")
         r = run([P], seenP(pfd()), ctxP(prow(price_verified_at=iso(NOW - PRICE_MAX_AGE_MS + 60_000))))
-        ck(r["allow"] is True, "a price verified just under 24h ago passes (boundary)")
+        ck(r["allow"] is True and "information only" not in r["receipts"][0]["reason"], "a price under 24h old passes with no note")
         r = run([P], seenP(pfd()), ctxP(prow(price_verified_at=None)))
         ck(r["allow"] is False and "missing or unreadable" in r["receipts"][0]["reason"], "no price_verified_at blocks")
         r = run([P], seenP(pfd()), ctxP(prow(price_verified_at="2026-11-20 08:35:00")))
