@@ -1,7 +1,7 @@
 {
   "name": "spend-delete-ask",
-  "version": "0.1.1795579820",
-  "description": "Asks the operator before any tool that moves money, spends a balance or deletes something a session cannot restore (Stripe, PayPal, QuickBooks, link carts, Roominate, Airtable/Notion/Drive/GitHub/Cloudflare/Supabase deletes).",
+  "version": "0.1.1798066383",
+  "description": "Asks the operator before any tool that moves money, spends a balance, sends an email or deletes something a session cannot restore (Roominate is governed by roominate-order-guard instead; Stripe, PayPal, QuickBooks, Mercury, link carts and orders, new Supabase projects and branches, Gmail sends, Airtable/Notion/Drive/GitHub/Cloudflare/Supabase deletes).",
   "author": {
     "name": "Brand Bridge Media"
   }

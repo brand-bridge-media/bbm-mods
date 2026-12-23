@@ -30,6 +30,31 @@ export const MONEY_TOOLS: readonly string[] = [
   'mcp__plugin_small-business_intuit-quickbooks__qbo_payroll_create_employee',
   'mcp__plugin_small-business_intuit-quickbooks__money_onboarding_application_submit',
   'mcp__plugin_small-business_intuit-quickbooks__quickbooks_transaction_import',
+  'mcp__Mercury__requestSendMoney',
+  'mcp__Mercury__requestTransferMoney',
+  'mcp__Insert_Link__create_order',
+  'mcp__Insert_Link__confirm',
+  'mcp__Supabase__create_project',
+  'mcp__Supabase__create_branch',
+  'mcp__Supabase_Muni__create_branch',
+]
+
+/** What a yes does, for tools whose name does not say it. */
+const SPENDS: Record<string, string> = {
+  'mcp__Mercury__requestSendMoney': 'it asks Mercury to pay someone from the company bank account',
+  'mcp__Mercury__requestTransferMoney': 'it asks Mercury to move money between two of the company bank accounts',
+  'mcp__Insert_Link__create_order': 'it orders the paid links in the cart',
+  'mcp__Insert_Link__confirm': 'it pays for a link order from the Insert.Link balance',
+  'mcp__Supabase__create_project': 'it opens a new Supabase project, which can add to the monthly bill',
+  'mcp__Supabase__create_branch': 'it starts a second copy of the database, billed by the hour while it exists',
+  'mcp__Supabase_Muni__create_branch': 'it starts a second copy of the database, billed by the hour while it exists',
+}
+
+/** Tools that send an email at once (WORK-2876). Drafts, labels and reads stay silent. */
+export const OUTBOUND_TOOLS: readonly string[] = [
+  'mcp__Gmail__send_message',
+  'mcp__Gmail__reply',
+  'mcp__Gmail__forward',
 ]
 
 /** Deletes and trash on systems with no undo from a session. */
@@ -58,12 +83,17 @@ export const DESTRUCTIVE_TOOLS: readonly string[] = [
 ]
 
 const MONEY = new Set(MONEY_TOOLS)
+const OUTBOUND = new Set(OUTBOUND_TOOLS)
 const DESTRUCTIVE = new Set(DESTRUCTIVE_TOOLS)
 
 /** The ask text for a tool, or undefined when it does not ask. */
 export function askFor(tool: string): string | undefined {
   if (MONEY.has(tool) || MONEY_SERVERS.some(p => tool.startsWith(p))) {
-    return `[mod:spend-delete-ask] ${tool} moves money or spends a balance. Approve only if the operator asked for exactly this.`
+    const what = SPENDS[tool] ? `: ${SPENDS[tool]}` : ''
+    return `[mod:spend-delete-ask] ${tool} moves money or spends a balance${what}. Approve only if the operator asked for exactly this.`
+  }
+  if (OUTBOUND.has(tool)) {
+    return `[mod:spend-delete-ask] ${tool} sends an email from the operator's mailbox right away. It leaves the company and cannot be taken back. Approve only if the operator asked for exactly this.`
   }
   if (DESTRUCTIVE.has(tool)) {
     return `[mod:spend-delete-ask] ${tool} deletes something a session cannot restore. Approve only if the operator asked for exactly this.`
