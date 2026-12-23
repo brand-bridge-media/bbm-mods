@@ -697,6 +697,10 @@ def changes_from_git(top: str, base: str, ref: str, r: dict, run=_run) -> list[d
     rc, out = run(["git", "-C", top, "diff", "--name-status", "--no-renames", rng])
     if rc != 0:
         return None
+    # The "before" text comes from where the branch left main, the same point the file list is measured from. The newest
+    # main also holds entries other PRs added since, so an add-only branch looked as if it removed them (HEALTH-1152).
+    rc, mb = run(["git", "-C", top, "merge-base", f"origin/{base}", ref])
+    fork = mb.strip() if rc == 0 else ""
     changes = []
     for ln in out.splitlines():
         parts = ln.split("\t")
@@ -710,8 +714,9 @@ def changes_from_git(top: str, base: str, ref: str, r: dict, run=_run) -> list[d
                 return None
             c = _change(c["path"], c["status"], patch)
         if texts:
-            # An unreadable side comes back as empty text, which json_grow refuses, so the file stays gated.
-            c["base_text"] = run(["git", "-C", top, "show", f"origin/{base}:{c['path']}"])[1]
+            # An unreadable side comes back as empty text, which json_grow refuses, so the file stays gated. No fork
+            # point: never ask git, because `git show :<path>` reads the staged copy (the branch's own) and would pass.
+            c["base_text"] = run(["git", "-C", top, "show", f"{fork}:{c['path']}"])[1] if fork else ""
             c["head_text"] = run(["git", "-C", top, "show", f"{ref}:{c['path']}"])[1]
         if c["status"] == "D" and texts:
             c["referenced"] = head_names(run, ref, os.path.basename(c["path"]), top)

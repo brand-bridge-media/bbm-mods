@@ -9,6 +9,48 @@ import sys
 import tempfile
 
 
+def main_moved_checks(m, infra, check) -> None:
+    """HEALTH-1152: main gained a list entry after the branch was cut. A real repo, because the fault was in which commit
+    git was asked for, and a fake answers whatever it is asked."""
+    path = "scripts/ci/tests_suites.config.json"
+
+    def body(paths, other=1):
+        return m.json.dumps({"trimmed_pr_paths": {"s": paths}, "other": other})
+    with tempfile.TemporaryDirectory() as top:
+        def git(*a):
+            m.subprocess.run(["git", "-C", top, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+
+        def commit(text):
+            with open(os.path.join(top, path), "w", encoding="utf-8") as fh:
+                fh.write(text)
+            git("add", path)
+            git("commit", "-qm", "x")
+        os.makedirs(os.path.join(top, os.path.dirname(path)))
+        git("init", "-q", "-b", "main")
+        commit(body(["a", "b"]))
+        for name, text in {"adds": body(["a", "b", "mine"]), "removes": body(["a"]), "other-key": body(["a", "b"], 2)}.items():
+            git("checkout", "-q", "-b", name, "main")
+            commit(text)
+        git("checkout", "-q", "main")
+        commit(body(["a", "b", "theirs"]))
+        git("update-ref", "refs/remotes/origin/main", "main")
+
+        def gated(branch, mb=None):
+            git("checkout", "-q", branch)  # the index then holds the branch's own copy, as in a session and in `quick`
+
+            def run(argv):
+                return mb if mb is not None and "merge-base" in argv else m._run(argv)
+            return m.gated_changes(m.changes_from_git(top, "main", branch, infra, run=run), infra)
+        check("main moved: an add-only branch passes", gated("adds"), [])
+        check("main moved: a branch that removes an entry is gated", gated("removes"), [path])
+        check("main moved: a branch that changes another key is gated", gated("other-key"), [path])
+        for label, mb in {"git failed": (128, ""), "empty answer": (0, "\n")}.items():
+            check(f"no fork point ({label}): a removal is gated", gated("removes", mb), [path])
+            check(f"no fork point ({label}): an addition is gated too", gated("adds", mb), [path])
+        fork = m._run(["git", "-C", top, "merge-base", "origin/main", "adds"])[1]
+        check("no fork point (git failed but printed a commit): gated", gated("adds", (1, fork)), [path])
+
+
 def run(m) -> int:
     globals().update({k: v for k, v in vars(m).items() if not k.startswith("__")})
     results: list[tuple[str, bool]] = []
@@ -233,8 +275,10 @@ def run(m) -> int:
         def run(argv):
             if "--name-status" in argv:
                 return 0, "D\t.github/workflows/run-old.yml\n"
+            if "merge-base" in argv:
+                return 0, "f0\n"
             if "show" in argv:
-                return (0, wf_text) if ("origin/main:" in argv[-1] or "s1^:" in argv[-1]) else (128, "")
+                return (0, wf_text) if ("f0:" in argv[-1] or "s1^:" in argv[-1]) else (128, "")
             if "grep" in argv:
                 return grep_rc, grep_out
             if "log" in argv:
@@ -303,6 +347,7 @@ def run(m) -> int:
     check("retire: a deleted gated script is not a workflow, gated", gated_changes([ch("scripts/ci/x.py", status="D")], infra), ["scripts/ci/x.py"])
     check("retire: needs the base text, not hunks", needs_content(".github/workflows/run-a.yml", "D", infra), (False, True))
     check("retire: an edit is not a retirement", _rule_cfg(".github/workflows/x.yml", "M", infra)["rule"], "dispatch_leaf")
+    main_moved_checks(m, infra, check)
     check("retire_passes: no on: block", retire_passes({"base_text": "jobs: {}", "referenced": False}), False)
     check("head_names: a hit", head_names(lambda a: (0, "infra/ops-lane.json\n"), "h", "run-a.yml"), True)
     check("head_names: no hit (grep exit 1)", head_names(lambda a: (1, ""), "h", "run-a.yml"), False)
@@ -565,8 +610,8 @@ def run(m) -> int:
 
     ok = {"--show-toplevel": (0, "/repo\n"), "get-url": (0, "git@github.com:o/r.git\n"), "--verify": (0, ""),
           "--name-status": (0, "A\t.github/workflows/test-a.yml\nM\tscripts/run_selftests.sh\nD\told.sh\n"),
-          "-U0": (0, "@@ -3 +3,2 @@\n+x\n"), "fetch": (0, "")}
-    show = {"origin/main:scripts/ci/risk_tiers.json": (0, '{"tier2": []}'),
+          "-U0": (0, "@@ -3 +3,2 @@\n+x\n"), "fetch": (0, ""), "merge-base": (0, "f0\n")}
+    show = {"f0:scripts/ci/risk_tiers.json": (0, '{"tier2": []}'),
             "origin/b:scripts/ci/risk_tiers.json": (0, '{"tier2": ["z"]}')}
     tiers_ok = dict(ok, **{"--name-status": (0, "M\tscripts/ci/risk_tiers.json\n")}, **show)
     run, _ = fake(tiers_ok)
