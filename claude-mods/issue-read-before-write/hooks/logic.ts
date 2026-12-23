@@ -52,8 +52,8 @@ function mcpTarget(args: Record<string, unknown>): string | undefined {
   return usable ? ref(repo, String(n).trim()) : `${repo.toLowerCase()}#${BAD_SHAPE}`
 }
 
-/** One `gh api` call inside a shell command: its issue, whether it reads comments, whether it writes. */
-type GhCall = { issue: string; readsComments: boolean; writes: boolean }
+/** One `gh api` call inside a shell command: its issue, whether it reads comments, writes, or posts a comment. */
+type GhCall = { issue: string; readsComments: boolean; writes: boolean; posted: boolean }
 
 const ISSUE_PATH = /(?:^|[\s'"/])repos\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)(\/comments)?(?=[\s'"?]|$)/
 const WRITE_METHOD = /(?:-X|--method)[\s=]+['"]?(POST|PATCH|PUT|DELETE)\b/i
@@ -64,13 +64,46 @@ const FIELDS = /(?:^|\s)(?:-f|-F|--field|--raw-field|--input)(?:[\s=])/
 // easily turn it into a body, so it never counts as a read; without an explicit GET it counts as a write.
 const FED = /(?:^|\s)<{1,2}/
 
+// A loop over written-out numbers is read as the calls it makes: 96 comment reads of one session on 2026-12-23 had
+// this form and none was recorded (WORK-2932). Any other list stays unknown.
+const LOOP = /\bfor\s+(\w+)\s+in((?:\s+\d+)+)\s*[;\n]\s*do\b([\s\S]*?[;\n])\s*done\b/g
+
+function unrolled(command: string): string {
+  return command.replace(LOOP, (_all, name: string, list: string, body: string) => {
+    const use = new RegExp(`\\$(?:${name}\\b|\\{${name}\\})`, 'g')
+    return list.trim().split(/\s+/).map(n => body.replace(use, n)).join('\n')
+  })
+}
+
+const TOKEN = /\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|&&|[;|\n`()]/g
+
+/** A `gh api` segment cut where its own command ends, spaces around the separator or not, and what follows. The next
+ *  command's heredoc, redirect or -f made a plain comment read look like a write (WORK-2932). A quoted string that
+ *  holds a space is blanked: the `;`, `|`, `<` or `-f` in a jq program or a comment body is text, not shell. */
+function ownCommand(seg: string): { body: string; rest: string } {
+  let body = ''
+  let at = 0
+  let depth = 0
+  for (const m of seg.matchAll(TOKEN)) {
+    const t = m[0]
+    if (t === '(') depth++
+    else if (t === ')' && depth > 0) depth--
+    else if (depth === 0 && /^(?:&&|[;|\n`)])$/.test(t)) return { body: body + seg.slice(at, m.index), rest: seg.slice(m.index) }
+    if (/^['"][\s\S]*\s/.test(t)) {
+      body += seg.slice(at, m.index) + "''"
+      at = m.index + t.length
+    }
+  }
+  return { body: body + seg.slice(at), rest: '' }
+}
+
 /** Every `gh api` segment of a shell command that names a tracker issue, in order. */
 export function ghCalls(command: string): GhCall[] {
   const out: GhCall[] = []
-  const segs = command.split(/(?=\bgh\s+api\b)/)
+  const segs = unrolled(command).split(/(?=\bgh\s+api\b)/)
   segs.forEach((seg, i) => {
     if (!/^gh\s+api\b/.test(seg.trim())) return
-    const body = seg.split(/\s(?:&&|\|\||;|\|)\s/)[0] ?? ''
+    const { body, rest } = ownCommand(seg)
     const m = body.match(ISSUE_PATH)
     const [, owner = '', repo = '', num = '', tail] = m ?? []
     if (!m || !isTracker(owner, repo)) return
@@ -78,20 +111,23 @@ export function ghCalls(command: string): GhCall[] {
     const fed = (before.endsWith('|') && !before.endsWith('||')) || FED.test(body)
     // `a || gh api …` may never run, and `gh api … || true` hides a failed call behind a passing command:
     // neither earns read credit (fail closed on shell control flow). Writes still count either way.
-    const masked = before.endsWith('||') || /^\s*\|\|/.test(seg.slice(body.length))
+    const masked = before.endsWith('||') || /^[\s)"`]*\|\|/.test(rest)
     const explicitGet = GET_METHOD.test(body)
     const writes = WRITE_METHOD.test(body) || (!explicitGet && (FIELDS.test(body) || fed))
-    out.push({ issue: ref(repo, num), readsComments: Boolean(tail) && !writes && !fed && !masked, writes })
+    // A comment that was really sent: piped-in text without a field or --input is a write by caution only.
+    const posted = Boolean(tail) && writes && !masked && FIELDS.test(body)
+    out.push({ issue: ref(repo, num), readsComments: Boolean(tail) && !writes && !fed && !masked, writes, posted })
   })
   return out
 }
 
-/** Issues this call counts as READING the comments of (recorded once the call succeeded). */
+/** Issues this call counts as READING the comments of (recorded once the call succeeded). The session's own comment
+ *  counts: it is then the newest one, and the session wrote it. */
 export function readsOf(tool: string, input: Record<string, unknown>): string[] {
-  if (tool === 'Bash') return ghCalls(String(input.command ?? '')).filter(c => c.readsComments).map(c => c.issue)
+  if (tool === 'Bash') return ghCalls(String(input.command ?? '')).filter(c => c.readsComments || c.posted).map(c => c.issue)
   if (!GITHUB_MCP.test(tool)) return []
-  if (leafOf(tool) !== 'issue_read') return []
-  if (String(input.method ?? '').toLowerCase() !== 'get_comments') return []
+  const leaf = leafOf(tool)
+  if (leaf !== 'add_issue_comment' && !(leaf === 'issue_read' && String(input.method ?? '').toLowerCase() === 'get_comments')) return []
   const t = mcpTarget(input)
   // A bad-shape read names no issue, so it never covers a write.
   return t && !t.endsWith(BAD_SHAPE) ? [t] : []
@@ -129,7 +165,9 @@ export function denyText(issue: string, seen: string[]): string {
     `twice reported live from its title while its newest comment recorded it dormant). Read them first, then retry:\n` +
     `  issue_read(method="get_comments", owner="${OWNER}", repo="${repo}", issue_number=${n})\n` +
     `  or: gh api "repos/${OWNER}/${repo}/issues/${n}/comments?per_page=100"\n` +
-    `Read the NEWEST comment. Issues whose comments this session has read: ${seen.length ? seen.join(', ') : 'none'}. (LC-2141)`
+    `Read the NEWEST comment. Only these count as a read: the two calls above with the number written out (or a loop like ` +
+    `\`for n in 12 13; do gh api ".../issues/$n/comments"; done\`), and this session's own comment. A Python script, a saved ` +
+    `file or any other variable is not seen. Recorded so far in this session: ${seen.length ? seen.join(', ') : 'none'}. (LC-2141)`
 }
 
 /** Deny for the first written issue with no recorded comment read; allow otherwise. */

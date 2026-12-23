@@ -1,6 +1,6 @@
 {
   "name": "issue-read-before-write",
-  "version": "0.1.1797786748",
+  "version": "0.1.1798066379",
   "description": "Refuses a comment, edit or close on a GitHub tracker issue (bbm-work, bbm-health-issues, bbm, bbm-content) whose comments this session has not read. GitHub successor of jira-read-before-write (LC-2141). Shadow (a note, the call runs) through 2027-01-03, then enforced.",
   "types": "./types/index.d.ts",
   "author": {
