@@ -18,15 +18,13 @@ Protocol: `python3 -I where-we-stand.py` reads ONE JSON object from stdin,
 {"cmd": "...", ...}, and prints one JSON object. Commands:
 
   trigger          {tool_name, tool_input}                   -> wws_trigger.classify
-  sql_knowledge    {terms, tickets}                          -> {sql}
+  sql_knowledge    {terms, tickets, like?}                        -> {sql}
   sql_production   {terms, tickets, kind, refs?}             -> {sql, asked}   (refs: the moot read, LC-1907)
   moot_refs        {jira}                                    -> {needed, tickets, runs, slugs}
-  sql_jira_fire    {tickets}                                 -> {sql}      (pg_net GETs, Jira)
-  sql_jira_collect {req_ids}                                 -> {sql}
   parse_knowledge  {rows, terms?, tickets?} | {error}        -> {evidence}
   parse_production {rows, asked, functions_raw?, terms} | {error} -> {evidence}
   discover         {tickets, knowledge, production, jira?}   -> {tickets, prs}
-  parse_jira       {tickets, fired, collected} | {error}     -> {evidence}
+  parse_issues     {tickets, items:[{key, issue, comments|error}]} -> {evidence, aliases, like}
   parse_prs        {asked, items:[{number, text|error}]} | {error} -> {evidence}
   render           {topic, today, evidence, terms?, tickets?} -> {card, verdict, receipts}
   normalize        {tickets?, terms?, prs?, kind?}           -> {kind, topic, tickets, terms, prs}  (on-demand tool)
@@ -61,10 +59,11 @@ TICKET = wws_trigger.TICKET
 TERM = wws_trigger.TERM
 VERSION = re.compile(r"^\d{14}$")
 RUN_ID = wws_trigger.RUN_ID
-BRANCH_TICKET = re.compile(r"^(lch|lcc|lc|bbm)(\d{1,6})(?:[-_]|$)", re.IGNORECASE)
+BRANCH_TICKET = re.compile(r"^(work|health)(\d{1,6})(?:[-_]|$)", re.IGNORECASE)
 KINDS = ("ticket-status", "diagnosis", "article-status")
-JIRA_BASE = "https://b-b-m.atlassian.net/rest/api/2/"
-JIRA_USER = "info@brandbridge.media"
+MIGRATED = re.compile(r"\AMigrated from ([A-Z]{2,4}-\d{1,6})\b")  # first line of every issue copied from Jira
+LIKE_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_]{2,39}")
+LIKE_MAX = 4  # memories found only by likeness to the issue's title
 
 
 def _tickets(vals) -> list:
@@ -86,9 +85,18 @@ def _arr(vals: list, cast: str = "text") -> str:
     return "array[" + ",".join("'" + v + "'" for v in vals) + f"]::{cast}[]" if vals else f"array[]::{cast}[]"
 
 
-def sql_knowledge(terms: list, tickets: list) -> str:
-    """Memories matching any term or ticket (score = how many match), plus the whole supersession
-    chain of every hit so the card can walk to the terminal node; non-outdated articles. SELECT only."""
+def like_words(text) -> str:
+    """The plain words of a title, safe to quote: letters, digits and underscores only. Fewer than 3 words is too vague."""
+    words = list(dict.fromkeys(LIKE_WORD.findall(str(text or ""))))[:20]
+    return " ".join(words) if len(words) >= 3 else ""
+
+
+def sql_knowledge(terms: list, tickets: list, like: str | None = "") -> str:
+    """Memories matching any term or ticket (score = how many match), plus the few most like an issue's title (score 0:
+    a new issue is named by no memory yet), plus the whole supersession chain of every hit so the card can walk to the
+    terminal node; non-outdated articles. SELECT only."""
+    words = like_words(like)
+    near = f" union select id from public.knowledge_capture_similar('{words}', {LIKE_MAX})" if words else ""
     needles = _terms(terms) + [t.lower() for t in _tickets(tickets)]
     n = _arr(needles)
     hit = ("lower(t) = any(select lower(x) from unnest(m.topics) x) or m.content ilike '%'||t||'%' "
@@ -96,7 +104,7 @@ def sql_knowledge(terms: list, tickets: list) -> str:
     return (
         f"with recursive t(t) as (select unnest({n})), "
         f"scored as (select m.id, m.created_at, (select count(*) from t where {hit}) s from public.knowledge_memories m), "
-        "base as (select id from scored where s > 0 order by s desc, created_at desc limit 12), "
+        f"base as ((select id from scored where s > 0 order by s desc, created_at desc limit 12){near}), "
         "chain(id) as (select id from base union select m.superseded_by from public.knowledge_memories m "
         "join chain c on m.id = c.id where m.superseded_by is not null) "
         "select json_build_object("
@@ -206,56 +214,6 @@ def sql_production(terms: list, tickets: list, kind: str, refs: dict | None = No
     return sql, asked
 
 
-def sql_jira_fire(tickets: list) -> str:
-    """Queue one pg_net GET per (ticket, newest comment | issue header). The Basic credential is built
-    inside the database from the vault secret and is never selected, so it cannot reach the session."""
-    rows = []
-    for k in _tickets(tickets):
-        # The newest comment is the state; the page behind it is read only for the quoted subjects, run ids and slugs that
-        # show WHEN a decision was first raised (wws_moot). It never leaves the database as text.
-        rows.append(f"('{k}','c','issue/{k}/comment?orderBy=-created&maxResults={wws_moot.COMMENT_PAGE}')")
-        rows.append(f"('{k}','i','issue/{k}?fields=summary,status,updated')")
-    if not rows:
-        return "select null::text as k, null::text as kind, null::bigint as req where false"
-    return (
-        "with s as (select 'Basic ' || replace(encode(convert_to('" + JIRA_USER + ":' || decrypted_secret, 'utf8'), 'base64'), E'\\n', '') a "
-        "from vault.decrypted_secrets where name = 'jira_api_token') "
-        f"select v.k, v.kind, net.http_get(url := '{JIRA_BASE}' || v.p, "
-        "headers := jsonb_build_object('Authorization', s.a, 'Accept', 'application/json'), timeout_milliseconds := 15000) as req "
-        "from s, (values " + ",".join(rows) + ") v(k, kind, p)"
-    )
-
-
-# One small profile per comment: id, date, quoted phrases, 8-hex tokens and hyphenated slug-like tokens, each capped.
-# Postgres has no lookbehind, so the loose patterns are filtered again in wws_moot.profile (an 8-digit date is not a run id).
-def _agg(pattern: str, lower: bool = False) -> str:
-    x = "lower(m[1])" if lower else "m[1]"
-    return ("(select coalesce(jsonb_agg(x), '[]'::jsonb) from (select distinct " + x + " as x from regexp_matches(c->>'body', '"
-            + pattern + "', 'g') m limit 8) t)")
-
-
-_IDX = ("(select coalesce(jsonb_agg(jsonb_build_object('id', c->>'id', 'created', c->>'created', "
-        "'q', " + _agg('"([^"]{4,60})"', True) + ", "
-        "'r', " + _agg(r'\m([0-9a-f]{8})\M') + ", "
-        "'s', " + _agg(r'\m([a-z0-9]+(?:-[a-z0-9]+){2,})\M') + ")), '[]'::jsonb) "
-        "from jsonb_array_elements((content::jsonb)->'comments') c)")
-
-
-def sql_jira_collect(req_ids: list) -> str:
-    ids = [str(int(i)) for i in req_ids or [] if str(i).lstrip("-").isdigit()]
-    return (
-        "select id, status_code, error_msg, case when status_code = 200 and content like '{%' then jsonb_build_object("
-        "'total', (content::jsonb)->'total', 'created', (content::jsonb)->'comments'->0->>'created', "
-        "'author', (content::jsonb)->'comments'->0->'author'->>'displayName', "
-        "'id', (content::jsonb)->'comments'->0->>'id', "
-        "'idx', " + _IDX + ", "
-        "'body', left((content::jsonb)->'comments'->0->>'body', 1500), "
-        "'status', (content::jsonb)->'fields'->'status'->>'name', 'summary', (content::jsonb)->'fields'->>'summary', "
-        "'updated', (content::jsonb)->'fields'->>'updated') end as j "
-        f"from net._http_response where id = any(array[{','.join(ids)}]::bigint[])"
-    )
-
-
 def _obj(v):
     if isinstance(v, str):
         try:
@@ -307,33 +265,45 @@ def _fn_day(v) -> str:
     return str(v or "")[:10]
 
 
-def parse_jira(p: dict) -> dict:
-    if p.get("error"):
-        return {"ok": False, "error": str(p["error"])[:200]}
-    fired = p.get("fired") or []
-    got = {int(r["id"]): r for r in p.get("collected") or [] if r.get("id") is not None}
-    out = []
+def _issue_status(d: dict) -> str:
+    """`open`, `closed` or `closed (not planned)`, plus the labels that say more than open: in-progress, deferred."""
+    state = str(d.get("state") or "").lower()
+    names = [str(x.get("name") if isinstance(x, dict) else x) for x in d.get("labels") or []]
+    more = [n for n in names if n in ("in-progress", "deferred", "deprioritised", "needs-operator") or n.startswith("state:")]
+    return f"{state} ({', '.join(more)})" if state == "open" and more else state
+
+
+def parse_issues(p: dict) -> dict:
+    """Per ticket, from the GitHub issue and the LAST page of its comments: state, title and the newest comment. Also what
+    the knowledge read needs next: the retired Jira key the issue was copied from, and the title's words."""
+    items = {str(i.get("key")): i for i in p.get("items") or [] if isinstance(i, dict)}
+    out, aliases, like = [], [], ""
     for k in _tickets(p.get("tickets")):
-        t: dict = {"key": k, "total": 0, "comment": None}
-        for f in (f for f in fired if f.get("k") == k):
-            r = got.get(int(f["req"]))
-            if r is None:
-                t["error"] = "no Jira response in time"
-                break
-            if r.get("status_code") != 200 or not isinstance(_obj(r.get("j")), dict):
-                t["error"] = f"Jira answered {r.get('status_code')} {str(r.get('error_msg') or '')[:80]}".strip()
-                break
-            j = _obj(r["j"])
-            if f.get("kind") == "c":
-                t["total"] = j.get("total")  # None stays None: a missing count is an unknown, not zero
-                if j.get("created"):
-                    t["comment"] = {"id": j.get("id"), "created": j["created"], "author": j.get("author"), "body": j.get("body")}
-                    t["comments"] = [wws_moot.profile(c) for c in _obj(j.get("idx")) or [] if isinstance(c, dict)]
-                    t["comments_complete"] = wws_moot.history_complete(j.get("total"), t["comments"])
-            else:
-                t.update(status=j.get("status"), summary=html.unescape(str(j.get("summary") or "")), updated=j.get("updated"))
+        t: dict = {"key": k, "total": None, "comment": None}
         out.append(t)
-    return {"ok": True, "tickets": out}
+        if k.split("-")[0] not in wws_card.ISSUE_KEYS:
+            t["error"] = f'Jira is retired; its GitHub copy starts with "Migrated from {k}"'
+            continue
+        it = items.get(k) or {}
+        d = _obj(it.get("issue"))
+        d = d.get("issue") if isinstance(d, dict) and isinstance(d.get("issue"), dict) else d
+        if it.get("error") or not isinstance(d, dict) or not d.get("state"):
+            t["error"] = str(it.get("error") or "unreadable issue response")[:120]
+            continue
+        t.update(status=_issue_status(d), summary=str(d.get("title") or ""), updated=d.get("updated_at"), total=d.get("comments"))
+        old = MIGRATED.match(str(d.get("body") or ""))
+        aliases += [old.group(1)] if old else []
+        like = like or str(d.get("title") or "")
+        cs = _obj(it.get("comments"))
+        cs = cs.get("comments") if isinstance(cs, dict) else cs
+        cs = sorted((c for c in cs or [] if isinstance(c, dict) and c.get("created_at")), key=lambda c: str(c["created_at"]))
+        if cs:
+            new = cs[-1]
+            t["comment"] = {"id": str(new.get("id") or ""), "created": new["created_at"], "author": (new.get("user") or {}).get("login"),
+                            "body": str(new.get("body") or "")[:1500]}
+            t["comments"] = [wws_moot.profile({"id": str(c.get("id") or ""), "created": c["created_at"], "body": str(c.get("body") or "")}) for c in cs]
+            t["comments_complete"] = wws_moot.history_complete(t["total"], t["comments"])
+    return {"evidence": {"ok": True, "tickets": out}, "aliases": aliases, "like": like}
 
 
 def parse_prs(p: dict) -> dict:
@@ -366,7 +336,7 @@ def normalize(p: dict) -> dict:
 
 
 def branch_ticket(branch) -> dict:
-    """The ticket a session's own branch names (`lc1893-where-we-stand` -> LC-1893), for the session-start card."""
+    """The ticket a session's own branch names (`work3089-lookup` -> WORK-3089), for the session-start card."""
     m = BRANCH_TICKET.match(str(branch or "").strip().split("/")[-1])
     return {"tickets": [f"{m.group(1).upper()}-{int(m.group(2))}"]} if m else {"tickets": []}
 
@@ -391,24 +361,20 @@ def handle(p: dict) -> dict:
     if cmd == "trigger":
         return wws_trigger.classify(p.get("tool_name"), p.get("tool_input"))
     if cmd == "sql_knowledge":
-        return {"sql": sql_knowledge(p.get("terms"), p.get("tickets"))}
+        return {"sql": sql_knowledge(p.get("terms"), p.get("tickets"), p.get("like"))}
     if cmd == "sql_production":
         sql, asked = sql_production(p.get("terms"), p.get("tickets"), str(p.get("kind") or ""), p.get("refs"))
         return {"sql": sql, "asked": asked}
     if cmd == "moot_refs":
         return moot_refs(p.get("jira") or {})
-    if cmd == "sql_jira_fire":
-        return {"sql": sql_jira_fire(p.get("tickets"))}
-    if cmd == "sql_jira_collect":
-        return {"sql": sql_jira_collect(p.get("req_ids"))}
     if cmd == "parse_knowledge":
         return {"evidence": parse_knowledge(p)}
     if cmd == "parse_production":
         return {"evidence": parse_production(p)}
     if cmd == "discover":
         return wws_card.discover(_tickets(p.get("tickets")), p.get("knowledge"), p.get("production"), p.get("jira"))
-    if cmd == "parse_jira":
-        return {"evidence": parse_jira(p)}
+    if cmd == "parse_issues":
+        return parse_issues(p)
     if cmd == "parse_prs":
         return {"evidence": parse_prs(p)}
     if cmd == "render":
@@ -466,13 +432,9 @@ def _selftest() -> int:
     ck(not re.search(r"\b(insert|update|delete|drop|alter)\b", dsql, re.IGNORECASE), "diagnosis SQL is read-only")
     ck(sql_production(["bad'x"], [], "article-status")[1]["slugs"] == [], "invalid slug dropped")
 
-    f = sql_jira_fire(["LC-1345", "x y"])
-    ck(f.count("net.http_get") == 1 and "('LC-1345','c','issue/LC-1345/comment?orderBy=-created&maxResults=100')" in f, "jira fire: one GET per ticket and kind")
-    ck("('LC-1345','i','issue/LC-1345?fields=summary,status,updated')" in f and "x y" not in f, "jira fire: header GET, invalid key dropped")
-    ck("decrypted_secret" in f and f.index("select v.k") < f.index("from s,") and "as a" not in f.split("select v.k")[1], "the credential is built in SQL and never selected")
-    ck("where false" in sql_jira_fire([]), "no tickets: empty fire")
-    c = sql_jira_collect([185661, "185662", "1; drop", None])
-    ck("array[185661,185662]::bigint[]" in c and "drop" not in c, "collect: ids are integers only")
+    near = sql_knowledge([], ["WORK-1"], "Show the brand's return window'); drop table x")
+    ck("knowledge_capture_similar('Show the brand return window drop table', 4)" in near and "work-1" in near, "a title is reduced to plain words before it is quoted")
+    ck("knowledge_capture_similar" not in sql_knowledge(["a-b"], [], "Fix it") + sql_knowledge(["a-b"], []), "a title of fewer than 3 words is too vague to search by")
 
     ck(parse_knowledge({"error": "boom"}) == {"ok": False, "error": "boom"}, "knowledge error is carried")
     ck(parse_knowledge({"rows": []})["ok"] is False, "no row is not ok")
@@ -494,21 +456,35 @@ def _selftest() -> int:
     pc = parse_production({"rows": [{"j": {"articles": [], "runs": [], "migrations": [], "crons": [{"jobname": "daily-catalog-ingest"}], "alerts": [{"check_type": "cron_http_failure"}]}}], "asked": {}, "terms": []})
     ck(pc["crons"][0]["jobname"] == "daily-catalog-ingest" and pc["alerts"][0]["check_type"] == "cron_http_failure", "production: crons and alerts are carried")
 
-    fired = [{"k": "LC-1", "kind": "c", "req": 1}, {"k": "LC-1", "kind": "i", "req": 2}, {"k": "LC-2", "kind": "c", "req": 3}, {"k": "LC-2", "kind": "i", "req": 4}]
-    col = [{"id": 1, "status_code": 200, "j": {"total": 2, "created": "2026-09-03T10:00:00.000-0500", "author": "S", "body": "removed"}},
-           {"id": 2, "status_code": 200, "j": {"status": "Done", "summary": "s", "updated": "2026-09-16T11:03"}},
-           {"id": 3, "status_code": 401, "error_msg": "nope"}]
-    pj = parse_jira({"tickets": ["LC-1", "LC-2", "LC-3"], "fired": fired, "collected": col})
-    t1, t2, t3 = pj["tickets"]
-    ck(pj["ok"] and t1["status"] == "Done" and t1["total"] == 2 and t1["comment"]["author"] == "S", "jira: status and newest comment joined by request id")
-    ck(t2["error"].startswith("Jira answered 401"), "jira: an HTTP error is carried on that ticket")
-    ck(t3["total"] == 0 and "status" not in t3, "jira: a ticket never fired stays empty (the check turns it into NOT CHECKED)")
-    pend = parse_jira({"tickets": ["LC-1"], "fired": fired[:2], "collected": col[:1]})
-    ck(pend["tickets"][0]["error"] == "no Jira response in time", "jira: a response that has not arrived is named")
-    ck(parse_jira({"error": "down"}) == {"ok": False, "error": "down"}, "jira error")
-    ck(parse_jira({"tickets": ["LC-1"], "fired": [fired[1]], "collected": [col[1] | {"j": {"status": "Done", "summary": "Legacy products &amp; brands", "updated": "x"}}]})["tickets"][0]["summary"] == "Legacy products & brands", "jira: HTML entities in a summary are decoded")
-    ck("left((content::jsonb)->'comments'->0->>'body', 1500)" in sql_jira_collect([1]), "jira: the newest comment body keeps 1500 characters")
-    ck(parse_jira({"tickets": ["LC-1"], "fired": [fired[0]], "collected": [{"id": 1, "status_code": 200, "j": {"total": 0}}]})["tickets"][0]["comment"] is None, "zero comments")
+    def iss(n=0, title="Fix the slow queue", body="b", state="open", labels=(), **extra):
+        return json.dumps({"issue": {"state": state, "title": title, "body": body, "comments": n, "updated_at": "2026-12-23T10:00:00Z", "labels": list(labels)}, **extra})
+
+    def com(*bodies):
+        return json.dumps({"comments": [{"id": i, "created_at": f"2026-12-{i:02d}T10:00:00Z", "user": {"login": "S"}, "body": b} for i, b in enumerate(bodies, 1)]})
+
+    def one(**item):
+        return parse_issues({"tickets": ["WORK-1"], "items": [{"key": "WORK-1", **item}]})["evidence"]["tickets"][0]
+
+    pi = parse_issues({"tickets": ["WORK-1", "HEALTH-2", "LC-3", "WORK-4"], "items": [
+        {"key": "WORK-1", "issue": iss(2, labels=["track:seo", "in-progress"], body="Migrated from LC-2510 (link)"), "comments": com("first", "removed " + "x" * 2000)},
+        {"key": "HEALTH-2", "error": "HTTP 401"}, "junk"]})
+    t1, t2, t3, t4 = pi["evidence"]["tickets"]
+    ck(pi["evidence"]["ok"] is True and t1["status"] == "open (in-progress)" and t1["summary"] == "Fix the slow queue" and t1["updated"] == "2026-12-23T10:00:00Z" and t1["total"] == 2, "issue: state with the label that says more, title, date")
+    ck(t1["comment"]["created"] == "2026-12-02T10:00:00Z" and t1["comment"]["author"] == "S" and t1["comment"]["id"] == "2" and t1["comment"]["body"].startswith("removed") and len(t1["comment"]["body"]) == 1500, "issue: the newest comment, at most 1500 characters")
+    ck(t1["comments_complete"] is True and len(t1["comments"]) == 2, "issue: the whole thread was read")
+    ck(t2["error"] == "HTTP 401" and "status" not in t2, "issue: a failed read is carried on that ticket")
+    ck("Migrated from LC-3" in t3["error"], "a retired Jira key says how to find its copy")
+    ck(t4["error"] == "unreadable issue response" and t4["total"] is None, "issue: one never read is an error, not an empty ticket")
+    ck(pi["aliases"] == ["LC-2510"] and pi["like"] == "Fix the slow queue", "the old key and the title feed the knowledge read")
+    ck(parse_issues({"tickets": ["WORK-1"], "items": [{"key": "WORK-1", "issue": iss(body="see Migrated from LC-1")}]})["aliases"] == [], "only a first line names the old key")
+    ck(parse_issues({}) == {"evidence": {"ok": True, "tickets": []}, "aliases": [], "like": ""}, "no ticket, nothing read")
+    ck(one(issue=iss(state="closed", labels=["in-progress"]))["status"] == "closed" and one(issue=iss(labels=[{"name": "deferred"}, {"name": "x"}]))["status"] == "open (deferred)", "a closed issue is closed whatever its labels; label objects are read too")
+    ck(one(issue=iss(0))["comment"] is None and one(issue=iss(0))["total"] == 0, "zero comments")
+    ck(one(issue=iss(1), comments="oops")["comment"] is None and wws_checks.check_jira({"ok": True, "tickets": [one(issue=iss(1), comments="oops")]})["verdict"] == wws_checks.NOT_CHECKED, "comments that could not be read are NOT CHECKED, never none")
+    ck(one(issue=json.dumps({"state": "open", "comments": 1}), comments=json.dumps([{"created_at": "2026-12-01T00:00:00Z"}]))["comment"]["body"] == "", "the bare GitHub shape is read too")
+    ck(one(issue='"x"')["error"] == one(issue="{}")["error"] == "unreadable issue response", "an answer without a state is an error")
+    ck(one(issue=iss(1), comments=json.dumps(["x", {"body": "no date"}, {"created_at": "2026-12-01T00:00:00Z", "body": "y"}]))["comment"]["body"] == "y", "a comment that is not a record, or has no date, is skipped")
+    ck(one(issue=iss(250), comments=com("a"))["comments_complete"] is False, "a thread longer than the page read says so")
 
     body = json.dumps({"state": "closed", "merged": True, "merged_at": "2026-07-05T00:00:00Z", "base": {"ref": "main"}, "title": "LCH-224 fix", "body": "Refs LC-1345"})
     pr = parse_prs({"asked": [694, "x", 770], "items": [{"number": 694, "text": body}, {"number": 770, "error": "404"}]})
@@ -528,55 +504,44 @@ def _selftest() -> int:
     ck([r["source"] for r in out["receipts"]] == ["knowledge", "jira", "github", "production", "decision_moot"], "render: five receipts")
 
     # --- LC-1907: the LC-1755 case end to end through the joint (real comment ids and dates; production read 2026-10-23)
-    idx = [{"id": "121832", "created": "2026-10-09T12:09:51.165-0500", "q": [], "r": [], "s": []},
-           {"id": "122959", "created": "2026-10-09T20:11:20.746-0500", "q": ["most durable"], "r": ["f312eb7b", "20261010"], "s": ["run-heading-research", "2026-10-10-ish"]},
-           {"id": "122964", "created": "2026-10-09T20:13:26.614-0500", "q": ["most durable"], "r": [], "s": []},
-           {"id": "151900", "created": "2026-10-22T17:53:27.834-0500", "q": ["most durable"], "r": [], "s": []}]
-    body = "STATE (2026-10-22): OPEN. Remaining: a live v2_s2b research session end to end on a real run, and the operator's open \"Most Durable\" ruling."
-    pj = parse_jira({"tickets": ["LC-1755"], "fired": [{"k": "LC-1755", "kind": "c", "req": 1}, {"k": "LC-1755", "kind": "i", "req": 2}],
-                     "collected": [{"id": 1, "status_code": 200, "j": {"total": 4, "id": "151900", "created": "2026-10-22T17:53:27.834-0500", "author": "BBM", "body": body, "idx": idx}},
-                                   {"id": 2, "status_code": 200, "j": {"status": "To Do", "summary": "Brand-by-pillar research", "updated": "2026-10-22T19:10:50.962-0500"}}]})
+    raw = [("121832", "2026-10-09T17:09:51Z", "Started."),
+           ("122959", "2026-10-10T01:11:20Z", "Open: the operator's \"Most Durable\" ruling. Run f312eb7b blocked in run-heading-research, asked 20261010."),
+           ("122964", "2026-10-10T01:13:26Z", "Still waiting on the \"Most Durable\" ruling."),
+           ("151900", "2026-10-22T22:53:27Z", "STATE (2026-10-22): OPEN. Remaining: a live v2_s2b research session end to end on a real run, and the operator's open \"Most Durable\" ruling.")]
+    pj = parse_issues({"tickets": ["WORK-1755"], "items": [{"key": "WORK-1755", "issue": iss(4), "comments": json.dumps({"comments": [
+        {"id": int(i), "created_at": at, "user": {"login": "BBM"}, "body": b} for i, at, b in raw]})}]})["evidence"]
     t = pj["tickets"][0]
-    ck(t["comment"]["id"] == "151900" and t["comments_complete"] is True and [c["id"] for c in t["comments"]] == ["121832", "122959", "122964", "151900"], "LC-1755: the newest comment's id and the comment profiles are carried")
-    ck(t["comments"][1]["r"] == ["f312eb7b"] and t["comments"][1]["s"] == ["run-heading-research"], "LC-1755: the SQL's loose run-id and slug lists are filtered again (a date is neither)")
-    def hist(tot, idx_n=4, **extra):
-        j = {"created": "2026-10-22T00:00:00.000+0000", "id": "9", "body": "x", "idx": [{"id": str(i), "created": "2026-10-01T00:00:00.000+0000", "q": [], "r": [], "s": []} for i in range(idx_n)], **extra}
-        if tot != "ABSENT":
-            j["total"] = tot
-        return parse_jira({"tickets": ["LC-1"], "fired": [{"k": "LC-1", "kind": "c", "req": 1}], "collected": [{"id": 1, "status_code": 200, "j": j}]})["tickets"][0]
-    for label, tot, n, want in (("exact", 4, 4, True), ("missing", "ABSENT", 4, False), ("null", None, 4, False), ("a string", "4", 4, False), ("larger than the page", 250, 4, False),
-                                  ("zero with a newest comment", 0, 4, False), ("more than the profiles read", 6, 4, False), ("a float", 4.0, 4, False)):
-        ck(hist(tot, n)["comments_complete"] is want, f"parse_jira: comments_complete for a total that is {label} is {want}")
-    ck(hist("ABSENT")["total"] is None and hist(None)["total"] is None and hist(0, 0)["total"] == 0, "parse_jira: a missing or null total stays None; a real zero stays 0")
-    ck(parse_jira({"tickets": ["LC-1"], "fired": [{"k": "LC-1", "kind": "c", "req": 1}], "collected": [{"id": 1, "status_code": 200, "j": {"total": 250, "created": "2026-10-22T00:00:00.000+0000", "id": "9", "body": "x", "idx": "[]"}}]})["tickets"][0]["comments_complete"] is False, "a thread longer than the page read says so")
+    ck(t["comment"]["id"] == "151900" and t["comments_complete"] is True and [c["id"] for c in t["comments"]] == [r[0] for r in raw], "LC-1755: the newest comment's id and the comment profiles are carried")
+    ck(t["comments"][1]["r"] == ["f312eb7b"] and t["comments"][1]["s"] == ["run-heading-research"], "LC-1755: run ids and slugs are picked from a comment (a date is neither)")
+    for label, tot, want in (("exact", 4, True), ("missing", None, False), ("larger than the page", 250, False), ("more than the comments read", 6, False)):
+        ck(one(issue=iss(tot), comments=com("a", "b", "c", "d"))["comments_complete"] is want, f"parse_issues: comments_complete for a total that is {label} is {want}")
     mr = moot_refs(pj)
-    ck(mr == {"needed": True, "tickets": ["LC-1755"], "runs": ["f312eb7b"], "slugs": ["run-heading-research"]}, "moot_refs: the run id comes from the comment that raised the decision")
+    ck(mr == {"needed": True, "tickets": ["WORK-1755"], "runs": ["f312eb7b"], "slugs": ["run-heading-research"]}, "moot_refs: the run id comes from the comment that raised the decision")
     withc = {"key": "LC-3", "comment": {"created": "2026-10-01T00:00Z", "body": "Awaiting operator ruling."}}
     ck(moot_refs({"tickets": [{**withc, "error": "404"}]})["needed"] is False and moot_refs({"tickets": [{"key": "LC-3", "comment": {"body": "Awaiting operator ruling."}}]})["needed"] is False and moot_refs({"tickets": [withc]})["tickets"] == ["LC-3"], "moot_refs: a ticket that errored, or whose comment has no date, is not looked up; a readable one is")
     ck(moot_refs({"tickets": [{"key": "LC-9", "comment": {"created": "2026-10-01T00:00Z", "body": "Shipped."}}]})["needed"] is False and moot_refs(None)["needed"] is False, "moot_refs: no open decision, no second read")
-    msql, masked = sql_production([], ["LC-1755"], "ticket-status", mr)
-    ck("jira_keys && array['LC-1755']::text[]" in msql and "like u||'%'" in msql and "array['f312eb7b']::text[]" in msql and "array['run-heading-research']::text[]" in msql, "moot SQL: the ticket's own runs, the named run ids and slugs")
+    msql, masked = sql_production([], ["WORK-1755"], "ticket-status", mr)
+    ck("jira_keys && array['WORK-1755']::text[]" in msql and "like u||'%'" in msql and "array['f312eb7b']::text[]" in msql and "array['run-heading-research']::text[]" in msql, "moot SQL: the ticket's own runs, the named run ids and slugs")
     ck("webflow_last_published" in msql and "refresh_runs" in msql and not re.search(r"\b(insert|update|delete|drop|alter)\b", msql, re.IGNORECASE) and masked["slugs"] == [], "moot SQL: reads the publish date and run status only, read-only, asks the topic check for nothing")
     ck("bad'x" not in sql_production([], ["LC-1"], "x", {"runs": ["bad'x", "zzzzzzzz"], "slugs": ["bad'x"]})[0], "moot SQL: only shape-checked ids reach it")
     ck("array[]::text[]" in sql_production([], [], "x", {"runs": [], "slugs": []})[0], "moot SQL: no refs is still valid SQL")
-    ck("'idx'" in sql_jira_collect([1]) and "regexp_matches(c->>'body'" in sql_jira_collect([1]) and "limit 8" in sql_jira_collect([1]) and "'id', (content::jsonb)->'comments'->0->>'id'" in sql_jira_collect([1]), "collect: id and per-comment profiles are built in the database, capped")
     ck(parse_production({"rows": [{"j": {}}], "asked": {}})["ok"] is False and parse_production({"rows": [{"j": {"articles": [], "runs": "x"}}], "asked": {}})["ok"] is False and parse_production({"rows": [{"j": {"articles": [], "runs": []}}], "asked": {}})["ok"] is True, "parse_production: a row without both lists is a broken read, not an empty one")
     prod = parse_production({"rows": [{"j": {"articles": [{"slug": "best-kid-pet-friendly-sofas", "status": "published", "webflow_last_published": "2026-10-21T17:01Z"}],
                                              "runs": [{"id": "f312eb7b-9b8a-49c0-8c2e-00446c76f199", "article_slug": "best-kid-pet-friendly-sofas", "status": "blocked", "updated_at": "2026-10-22T22:52Z", "jira_keys": []}]}}],
                              "asked": masked, "terms": []})
-    lc = render({"topic": "LC-1755", "today": "2026-10-23", "tickets": ["LC-1755"], "evidence": {"jira": pj, "production": {"ok": True, "asked": {}}, "moot_production": prod}})
+    lc = render({"topic": "WORK-1755", "today": "2026-10-23", "tickets": ["WORK-1755"], "evidence": {"jira": pj, "production": {"ok": True, "asked": {}}, "moot_production": prod}})
     ck(lc["moot"]["open"] == [] and lc["moot"]["clean"] == [] and lc["moot"]["unchecked"] == {}, "render: the per-ticket lists ride along with the moot summary")
-    ck(lc["verdict"] == "conflict" and "open decision on LC-1755 may be moot: best-kid-pet-friendly-sofas published 2026-10-21 after it was raised (comment 122959, 2026-10-10)" in lc["card"], "LC-1755: the card shows the CONFLICT and the verdict is conflict")
-    ck("decision_moot BLOCK" in lc["card"] and list(lc["moot"]["tickets"]) == ["LC-1755"] and lc["moot"]["verdict"] == "BLOCK", "LC-1755: the receipt is on the card and the guard gets the moot ticket")
-    neg = render({"topic": "LC-1755", "today": "2026-10-23", "tickets": ["LC-1755"], "evidence": {"jira": pj, "production": {"ok": True, "asked": {}}, "moot_production": {**prod, "articles": [], "runs": []}}})
+    ck(lc["verdict"] == "conflict" and "open decision on WORK-1755 may be moot: best-kid-pet-friendly-sofas published 2026-10-21 after it was raised (comment 122959, 2026-10-10)" in lc["card"], "LC-1755: the card shows the CONFLICT and the verdict is conflict")
+    ck("decision_moot BLOCK" in lc["card"] and list(lc["moot"]["tickets"]) == ["WORK-1755"] and lc["moot"]["verdict"] == "BLOCK", "LC-1755: the receipt is on the card and the guard gets the moot ticket")
+    neg = render({"topic": "WORK-1755", "today": "2026-10-23", "tickets": ["WORK-1755"], "evidence": {"jira": pj, "production": {"ok": True, "asked": {}}, "moot_production": {**prod, "articles": [], "runs": []}}})
     ck("decision_moot PASS" in neg["card"] and neg["moot"]["tickets"] == {} and neg["verdict"] != "conflict", "negative: an open decision with no linked published article or closed run stays OPEN")
-    blind = render({"topic": "LC-1755", "today": "2026-10-23", "tickets": ["LC-1755"], "evidence": {"jira": pj, "production": {"ok": True, "asked": {}}}})
+    blind = render({"topic": "WORK-1755", "today": "2026-10-23", "tickets": ["WORK-1755"], "evidence": {"jira": pj, "production": {"ok": True, "asked": {}}}})
     ck(blind["moot"]["verdict"] == "NOT CHECKED" and blind["moot"]["tickets"] == {}, "render: with an open decision and no moot read the receipt is NOT CHECKED; the topic's own production read does not stand in for it")
-    ck(neg["moot"]["open"] == ["LC-1755"] and neg["moot"]["clean"] == [], "render: an open decision with no linked publish is listed under open")
-    ck(list(blind["moot"]["unchecked"]) == ["LC-1755"] and blind["moot"]["open"] == [], "render: an unread decision is listed under unchecked, not open")
+    ck(neg["moot"]["open"] == ["WORK-1755"] and neg["moot"]["clean"] == [], "render: an open decision with no linked publish is listed under open")
+    ck(list(blind["moot"]["unchecked"]) == ["WORK-1755"] and blind["moot"]["open"] == [], "render: an unread decision is listed under unchecked, not open")
     shipped = render({"topic": "LC-9", "today": "2026-10-23", "tickets": ["LC-9"], "evidence": {"jira": {"ok": True, "tickets": [{"key": "LC-9", "comment": {"created": "2026-10-01T00:00Z", "body": "Shipped."}}]}, "production": {"ok": True, "asked": {}}}})
     ck(shipped["moot"]["clean"] == ["LC-9"], "render: a ticket with no open decision is listed under clean")
-    ck(handle({"cmd": "moot_refs", "jira": pj})["needed"] is True and "sql" in handle({"cmd": "sql_production", "tickets": ["LC-1755"], "refs": mr}), "cmds moot_refs and sql_production(refs)")
+    ck(handle({"cmd": "moot_refs", "jira": pj})["needed"] is True and "sql" in handle({"cmd": "sql_production", "tickets": ["WORK-1755"], "refs": mr}), "cmds moot_refs and sql_production(refs)")
     rows = [{"type": "user", "message": {"role": "user", "content": "go"}}, {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "> **NEEDS YOU:** LC-1755 — ruling needed on the heading."}]}}]
     g = handle({"cmd": "gate", "transcript_rows": rows, "cards": [{"tickets": ["LC-1755"], "at": None, "moot": {"verdict": "BLOCK", "tickets": {"LC-1755": "open decision on LC-1755 may be moot: x"}}}]})
     ck("block" in g and "may be moot" in g["block"], "cmd gate: the NEEDS YOU guard runs after the status gate")
@@ -584,14 +549,13 @@ def _selftest() -> int:
     ck(handle({"cmd": "t2_prs", "transcript_rows": t2rows}) == {"prs": [3214]}, "cmd t2_prs")
     ck("T2 order" in handle({"cmd": "t2_order", "transcript_rows": t2rows, "t2_evidence": {}}).get("block", ""), "cmd t2_order: no evidence is held")
 
-    ck(handle({"cmd": "trigger", "tool_name": "mcp__a__getJiraIssue", "tool_input": {"issueIdOrKey": "LC-1"}})["kind"] == "ticket-status", "cmd trigger")
+    ck(handle({"cmd": "trigger", "tool_name": "mcp__a__issue_read", "tool_input": {"method": "get", "owner": "brand-bridge-media", "repo": "bbm-work", "issue_number": 1}})["kind"] == "ticket-status", "cmd trigger")
     ck("sql" in handle({"cmd": "sql_knowledge", "terms": ["abc"], "tickets": []}), "cmd sql_knowledge")
     ck("asked" in handle({"cmd": "sql_production", "terms": ["abc"], "kind": "diagnosis"}), "cmd sql_production")
-    ck("sql" in handle({"cmd": "sql_jira_fire", "tickets": ["LC-1"]}) and "sql" in handle({"cmd": "sql_jira_collect", "req_ids": [1]}), "cmd jira sql")
     ck(handle({"cmd": "parse_knowledge", "error": "x"})["evidence"]["ok"] is False, "cmd parse_knowledge")
     ck(handle({"cmd": "parse_knowledge", "rows": [{"j": {"memories": [], "articles": [{"slug": "s", "wins": [{"p": 1, "w": "a-b-c here #1234"}]}]}}]})["evidence"]["articles"][0]["ctx"] == ["a-b-c here #1234"], "cmd parse_knowledge merges the windows")
     ck(handle({"cmd": "parse_production", "error": "x"})["evidence"]["ok"] is False, "cmd parse_production")
-    ck(handle({"cmd": "parse_jira", "error": "x"})["evidence"]["ok"] is False, "cmd parse_jira")
+    ck(handle({"cmd": "parse_issues", "tickets": ["WORK-1"], "items": [{"key": "WORK-1", "error": "x"}]})["evidence"]["tickets"][0]["error"] == "x", "cmd parse_issues")
     ck(handle({"cmd": "parse_prs", "error": "x"})["evidence"]["ok"] is False, "cmd parse_prs")
     ck(handle({"cmd": "discover", "tickets": ["LC-2", "bad"], "knowledge": {}, "production": {}}) == {"tickets": ["LC-2"], "prs": []}, "cmd discover")
     ck("card" in handle({"cmd": "render", "topic": "t", "today": "d", "evidence": {}}), "cmd render")
@@ -605,17 +569,13 @@ def _selftest() -> int:
     ck(parse_production({"error": "e", "rows": [good_row], "asked": {}})["ok"] is False and parse_knowledge({"error": "e", "rows": [{"j": {"memories": [], "articles": []}}]})["ok"] is False, "an error wins over rows: a failed read is never half-trusted")
     pp2 = parse_production({"rows": [good_row], "asked": {"slugs": ["a"]}, "terms": []})
     ck(pp2["articles"] == [{"slug": "a"}] and pp2["runs"] == [{"id": "r"}] and pp2["migrations"] == [{"version": "v"}] and pp2["asked"] == {"slugs": ["a"]}, "production rows pass through unchanged")
-    odd = parse_jira({"tickets": ["LC-1"], "fired": [{"k": "LC-1", "kind": "c", "req": 1}], "collected": [{"id": 1, "status_code": 200, "j": None}]})
-    ck(odd["tickets"][0]["error"] == "Jira answered 200", "jira: a 200 with no readable body is an error, not an empty ticket")
-    odd2 = parse_jira({"tickets": ["LC-1"], "fired": [{"k": "LC-1", "kind": "c", "req": 1}], "collected": [{"id": 1, "status_code": 404, "error_msg": "gone", "j": {"total": 3}}]})
-    ck(odd2["tickets"][0]["error"] == "Jira answered 404 gone", "jira: a 404 is an error even when a body parsed, and its message is kept")
     ck(handle({"cmd": "sql_production", "terms": ["some-slug"], "kind": "article-status"})["asked"]["slugs"] == ["some-slug"], "cmd sql_production passes the kind through")
-    ck(handle({"cmd": "normalize", "tickets": ["LC-1"]})["kind"] == "ticket-status" and handle({"cmd": "branch_ticket", "branch": "lc7-x"}) == {"tickets": ["LC-7"]}, "cmd normalize and branch_ticket")
+    ck(handle({"cmd": "normalize", "tickets": ["LC-1"]})["kind"] == "ticket-status" and handle({"cmd": "branch_ticket", "branch": "work7-x"}) == {"tickets": ["WORK-7"]}, "cmd normalize and branch_ticket")
     ck(parse_prs({"asked": [1], "items": [{"number": 1, "text": json.dumps({"state": "open"})}]}) == {"ok": True, "asked": [1], "prs": [{"number": 1, "state": "open", "merged": False, "merged_at": None, "updated_at": None, "base": None, "sha": None, "head_sha": None, "title": None, "keys": []}]}, "parse_prs: the full shape of a PR record")
     me = os.path.abspath(__file__)
     import subprocess
-    run1 = subprocess.run([sys.executable, "-I", me], input=json.dumps({"cmd": "branch_ticket", "branch": "lc42-x"}), capture_output=True, text=True, timeout=30)
-    ck(run1.returncode == 0 and json.loads(run1.stdout) == {"tickets": ["LC-42"]}, "main: one JSON object in, one JSON object out")
+    run1 = subprocess.run([sys.executable, "-I", me], input=json.dumps({"cmd": "branch_ticket", "branch": "work42-x"}), capture_output=True, text=True, timeout=30)
+    ck(run1.returncode == 0 and json.loads(run1.stdout) == {"tickets": ["WORK-42"]}, "main: one JSON object in, one JSON object out")
     run2 = subprocess.run([sys.executable, "-I", me], input="", capture_output=True, text=True, timeout=30)
     ck(json.loads(run2.stdout) == {"error": "unknown cmd None"}, "main: empty stdin is an unknown command, not a crash")
     run3 = subprocess.run([sys.executable, "-I", me], input="{not json", capture_output=True, text=True, timeout=30)
@@ -632,8 +592,8 @@ def _selftest() -> int:
     got = normalize(req)
     ck(got["topic"] and got["prs"] == [2065, 2066] and wws_gate.evaluate({"transcript_rows": rows, "cards": [{"topic": got["topic"], "tickets": got["tickets"], "terms": got["terms"], "prs": got["prs"]}]}) is None, "LCH-554 round trip: the request the gate block asks for passes normalize, and the card it yields covers the reply")
     ck(normalize({"prs": "694"})["prs"] == [] and normalize({"prs": [1, 2, 3, 4, 5, 6, 7]})["prs"] == [1, 2, 3, 4, 5], "normalize: prs must be a list, capped at 5")
-    ck(branch_ticket("lc1893-where-we-stand") == {"tickets": ["LC-1893"]} and branch_ticket("claude/lch528-mods") == {"tickets": ["LCH-528"]} and branch_ticket("bbm84-x") == {"tickets": ["BBM-84"]}, "branch_ticket: the ticket a branch names")
-    ck(branch_ticket("main") == {"tickets": []} and branch_ticket("feature/clean-stuff") == {"tickets": []} and branch_ticket(None) == {"tickets": []} and branch_ticket("lc-1893") == {"tickets": []}, "branch_ticket: no ticket, no card")
+    ck(branch_ticket("work3089-lookup") == {"tickets": ["WORK-3089"]} and branch_ticket("claude/health528-mods") == {"tickets": ["HEALTH-528"]}, "branch_ticket: the ticket a branch names")
+    ck(branch_ticket("main") == {"tickets": []} and branch_ticket("feature/clean-stuff") == {"tickets": []} and branch_ticket(None) == {"tickets": []} and branch_ticket("work-1893") == branch_ticket("lc1893-x") == {"tickets": []}, "branch_ticket: no ticket, no card")
     gate_rows = [{"type": "user", "message": {"role": "user", "content": "q"}}, {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "LC-9 is Done."}]}}]
     ck("LC-9" in handle({"cmd": "gate", "transcript_rows": gate_rows, "cards": []})["block"] and handle({"cmd": "gate", "transcript_rows": gate_rows, "cards": [{"tickets": ["LC-9"]}]}) == {}, "cmd gate: blocks an uncovered claim, passes a covered one")
     for x in fails:

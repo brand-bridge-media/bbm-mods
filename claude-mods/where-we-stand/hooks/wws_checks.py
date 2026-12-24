@@ -107,7 +107,7 @@ def check_jira(ev: dict) -> dict:
     the description of the finding, not of the state."""
     if not isinstance(ev, dict) or not ev.get("ok"):
         why = (ev or {}).get("error") if isinstance(ev, dict) else None
-        return receipt("jira", NOT_CHECKED, f"Jira not read: {why or 'no evidence'}")
+        return receipt("jira", NOT_CHECKED, f"GitHub issue not read: {why or 'no evidence'}")
     tickets = ev.get("tickets") or []
     if not tickets:
         return receipt("jira", NOT_CHECKED, "no ticket named by the topic or the sources", applicable=False)

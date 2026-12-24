@@ -37,7 +37,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wws_checks as C  # noqa: E402
 
 KEY = C.KEY
-PROJECTS = frozenset({"LC", "LCH", "LCC", "BBM"})
+PROJECTS = frozenset({"LC", "LCH", "LCC", "BBM"})  # retired Jira keys; what the Stop guards hold a reply to
+ISSUE_KEYS = frozenset({"WORK", "HEALTH"})  # GitHub issues (bbm-work, bbm-health-issues): the only tickets with a live state
+SHOWN = {"jira": "issue"}  # the receipt kept its old internal name; a reader sees what it reads today
 OTHER_REPOS = ("bbm-refresh-agent", "bbm-guardrails", "claude-skills", "bbm-content", "bbm-mods")
 PR_REF = re.compile(r"#(\d{2,5})\b")
 CORRECTS = re.compile(r"correct\w*\s+(?:to|of)\s+memory\s+([0-9a-f]{8})", re.IGNORECASE)
@@ -154,9 +156,9 @@ def pr_refs(text) -> list:
     return out
 
 
-def keys_in(text) -> list:
-    """Jira keys of the projects we run; `SHA-256` and `UTF-8` are not tickets."""
-    return [k for k in dict.fromkeys(KEY.findall(str(text or ""))) if k.split("-")[0] in PROJECTS]
+def keys_in(text, prefixes: frozenset = PROJECTS) -> list:
+    """Ticket keys with one of these prefixes; `SHA-256` and `UTF-8` are not tickets."""
+    return [k for k in dict.fromkeys(KEY.findall(str(text or ""))) if k.split("-")[0] in prefixes]
 
 
 def discover(topic_tickets: list, knowledge: dict, production: dict, jira: dict | None = None) -> dict:
@@ -164,11 +166,13 @@ def discover(topic_tickets: list, knowledge: dict, production: dict, jira: dict 
     ticket or the own source_id of one of the MOST relevant memories (score at least half the best); any number
     of passing mentions is noise (measured on three real topics: two, then three mentions still pulled in
     unrelated tickets). At most three are added. PRs rank by the summed relevance of the sources that cite them
-    (a memory's match score, an article's), then newest first. Capped: every ticket costs one Jira call and every PR one GitHub call."""
+    (a memory's match score, an article's), then newest first. Capped: every ticket costs two GitHub calls and every PR one.
+    Only GitHub issues are discovered: a retired Jira key has no live state. A memory found only by likeness (score 0) adds
+    nothing here, so an unrelated ticket or PR is never presented as evidence."""
     docs: dict = {}
     sourced: set = set()
     pdocs: dict = {}
-    mems = [m for m in (knowledge or {}).get("memories") or [] if m.get("is_active") and not m.get("superseded_by")]
+    mems = [m for m in (knowledge or {}).get("memories") or [] if m.get("is_active") and not m.get("superseded_by") and m.get("score") != 0]
 
     def sc(m: dict) -> int:
         return max(1, C._count(m.get("score")))  # a memory with no recorded score counts as one match
@@ -178,27 +182,25 @@ def discover(topic_tickets: list, knowledge: dict, production: dict, jira: dict 
     def add(table: dict, item, who, w: int = 1) -> None:
         table.setdefault(item, {})[who] = max(w, table.get(item, {}).get(who, 0))
 
-    for m in (knowledge or {}).get("memories") or []:
-        if not (m.get("is_active") and not m.get("superseded_by")):
-            continue
+    for m in mems:
         who = f"m:{m.get('id')}"
         text = f"{m.get('source_id') or ''} {m.get('content') or ''}"
-        for k in keys_in(text):
+        for k in keys_in(text, ISSUE_KEYS):
             add(docs, k, who)
         if sc(m) >= cutoff:
-            for k in keys_in(m.get("source_id")):
+            for k in keys_in(m.get("source_id"), ISSUE_KEYS):
                 sourced.add(k)
         for n in pr_refs(m.get("content")):
             add(pdocs, n, who, sc(m))
     for a in (knowledge or {}).get("articles") or []:
         who = f"a:{a.get('slug')}"
         for w in a.get("ctx") or []:
-            for k in keys_in(w):
+            for k in keys_in(w, ISSUE_KEYS):
                 add(docs, k, who)
             for n in pr_refs(w):
                 add(pdocs, n, who, max(1, C._count(a.get("sc"))))
     for r in (production or {}).get("runs") or []:
-        for k in keys_in(" ".join(str(x) for x in r.get("jira_keys") or [])):
+        for k in keys_in(" ".join(str(x) for x in r.get("jira_keys") or []), ISSUE_KEYS):
             add(docs, k, f"r:{r.get('id')}")
             sourced.add(k)
     for t in (jira or {}).get("tickets") or []:
@@ -321,7 +323,7 @@ def render(topic: str, today: str, receipts: list, terms: list | None = None) ->
     if not mems and not kf.get("articles"):
         lines.append(f"  - {by.get('knowledge', {}).get('reason') or 'knowledge not read'}")
     lines.append("")
-    lines.append("STATE (Jira, newest comment):")
+    lines.append("STATE (GitHub issue, newest comment):")
     for t in (jf.get("tickets") or [])[:MAX_TICKETS]:
         c = t.get("comment") or {}
         if c.get("created"):
@@ -331,7 +333,7 @@ def render(topic: str, today: str, receipts: list, terms: list | None = None) ->
         title = f' "{_clip(t.get("summary"), 70)}"' if t.get("summary") else ""
         lines.append(f"  - {t['key']} [{t.get('status')}]{title} updated {_ts(t.get('updated'))}{stale(t.get('updated'), today)} — {tail}")
     if not jf.get("tickets"):
-        lines.append(f"  - {by.get('jira', {}).get('reason') or 'Jira not read'}")
+        lines.append(f"  - {by.get('jira', {}).get('reason') or 'issue not read'}")
     lines.append("")
     lines.append("VERIFIED (GitHub / production):")
     for p in (gf.get("prs") or [])[:MAX_PRS]:
@@ -362,10 +364,10 @@ def render(topic: str, today: str, receipts: list, terms: list | None = None) ->
         lines.append("NOTES (do not change the verdict):")
         lines.extend(f"  - {n}" for n in soft)
     lines.append("")
-    lines.append("RECEIPTS: " + " | ".join(f"{r['source']} {r['verdict']}" for r in receipts))
+    lines.append("RECEIPTS: " + " | ".join(f"{SHOWN.get(r['source'], r['source'])} {r['verdict']}" for r in receipts))
     for r in receipts:
         if r["verdict"] != C.PASS:
-            lines.append(f"  {r['source']} {r['verdict']}: {_clip(r['reason'], 200)}")
+            lines.append(f"  {SHOWN.get(r['source'], r['source'])} {r['verdict']}: {_clip(r['reason'], 200)}")
     return "\n".join(lines)
 
 
@@ -396,26 +398,31 @@ def _selftest() -> int:
     ck(pr_refs("#7 and #12345 and #123456") == [12345], "numbers of two to five digits only")
     ck(pr_refs("see #694, again #694") == [694], "deduped")
     ck(keys_in("LC-1 SHA-256 UTF-8 LCH-22 lc-3 BBM-9") == ["LC-1", "LCH-22", "BBM-9"], "only our projects are tickets")
+    ck(keys_in("LC-1 WORK-2 HEALTH-3", ISSUE_KEYS) == ["WORK-2", "HEALTH-3"] and keys_in("WORK-2 is Done") == [], "issue keys are asked for by name; the Stop guards do not hold a reply to them")
 
     mem = {"id": "30d884a3-aaaa", "is_active": True, "superseded_by": None, "created": "2026-07-04", "memory_type": "lesson",
-           "source_id": "LCH-224", "content": "catalog-ingest hits 546 hourly. Partial fix in PR #694 and #770. See LCH-224 and LC-9. bbm-refresh-agent #155."}
-    mem2 = {**mem, "id": "m2", "source_id": "other", "content": "Again LC-9 and PR #694; LC-4 once."}
-    d = discover(["LC-1"], {"memories": [mem, mem2, {**mem, "id": "x", "is_active": False, "content": "LC-77 #5000"}]}, {"runs": [{"id": "r1", "jira_keys": ["LC-1860", "bad"]}]})
-    ck(d["tickets"] == ["LC-1", "LC-1860", "LCH-224"], "explicit first; a source_id or a run key qualifies; two mentions (LC-9) or one (LC-4) do not")
+           "source_id": "HEALTH-224", "content": "catalog-ingest hits 546 hourly. Partial fix in PR #694 and #770. See HEALTH-224 and WORK-9. bbm-refresh-agent #155."}
+    mem2 = {**mem, "id": "m2", "source_id": "other", "content": "Again WORK-9 and PR #694; WORK-4 once."}
+    d = discover(["WORK-1"], {"memories": [mem, mem2, {**mem, "id": "x", "is_active": False, "content": "WORK-77 #5000"}]}, {"runs": [{"id": "r1", "jira_keys": ["WORK-1860", "bad"]}]})
+    ck(d["tickets"] == ["WORK-1", "HEALTH-224", "WORK-1860"], "explicit first; a source_id or a run key qualifies; two mentions (WORK-9) or one (WORK-4) do not")
     ck(d["prs"] == [694, 770], "PRs rank by citing sources; another repo's #155 is dropped; inactive memories do not count")
-    da = discover([], {"articles": [{"slug": "alert-calibration", "ctx": ["retracted (see PR #770) LC-9", "PR #922 budget 40s"]}], "memories": [mem]}, {})
-    ck(da["prs"] == [770, 922, 694] and da["tickets"] == ["LCH-224"], "article windows contribute PRs; newer PR first on a tie; two sources are still not enough for a ticket")
-    d3 = discover([], {"memories": [{**mem, "id": "a1", "source_id": "z", "content": "LC-9 once"}, {**mem, "id": "a2", "source_id": "z", "content": "LC-9 twice"}, {**mem, "id": "a3", "source_id": "z", "content": "LC-9 thrice"}],
-                       "articles": [{"slug": "s", "ctx": ["LC-9 in an article"]}]}, {})
-    ck("LC-9" not in d3["tickets"], "a ticket mentioned by any number of sources, but nobody's own, never qualifies")
-    lo = discover([], {"memories": [{**mem, "id": "hi", "score": 4, "source_id": "LC-1", "content": "x"}, {**mem, "id": "lo", "score": 1, "source_id": "LC-2", "content": "x"}]}, {})
-    ck(lo["tickets"] == ["LC-1"], "a ticket that is only the source_id of a weakly matching memory does not qualify (score under half the best)")
+    da = discover([], {"articles": [{"slug": "alert-calibration", "ctx": ["retracted (see PR #770) WORK-9", "PR #922 budget 40s"]}], "memories": [mem]}, {})
+    ck(da["prs"] == [770, 922, 694] and da["tickets"] == ["HEALTH-224"], "article windows contribute PRs; newer PR first on a tie; two sources are still not enough for a ticket")
+    d3 = discover([], {"memories": [{**mem, "id": "a1", "source_id": "z", "content": "WORK-9 once"}, {**mem, "id": "a2", "source_id": "z", "content": "WORK-9 twice"}, {**mem, "id": "a3", "source_id": "z", "content": "WORK-9 thrice"}],
+                       "articles": [{"slug": "s", "ctx": ["WORK-9 in an article"]}]}, {})
+    ck("WORK-9" not in d3["tickets"], "a ticket mentioned by any number of sources, but nobody's own, never qualifies")
+    lo = discover([], {"memories": [{**mem, "id": "hi", "score": 4, "source_id": "WORK-1", "content": "x"}, {**mem, "id": "lo", "score": 1, "source_id": "WORK-2", "content": "x"}]}, {})
+    ck(lo["tickets"] == ["WORK-1"], "a ticket that is only the source_id of a weakly matching memory does not qualify (score under half the best)")
     wp = discover([], {"memories": [{**mem, "id": "w1", "score": 3, "content": "PR #5000"}, {**mem, "id": "w2", "score": 1, "content": "PR #6001"}, {**mem, "id": "w3", "score": 1, "content": "PR #6002"}]}, {})
     ck(wp["prs"] == [5000, 6002, 6001], "PRs rank by the summed relevance of the sources citing them, newest first on a tie")
-    dj = discover([], {}, {}, {"tickets": [{"key": "LC-1", "comment": {"body": "PR #1867 changes the runner; bbm-guardrails #12"}}]})
+    old = discover(["LC-9"], {"memories": [{**mem, "source_id": "LCH-224"}]}, {"runs": [{"id": "r", "jira_keys": ["LC-7"]}]})
+    ck(old["tickets"] == ["LC-9"], "a retired Jira key is read only when it was asked for")
+    nl = discover([], {"memories": [{**mem, "score": 0}, {**mem, "id": "m9", "score": 1, "source_id": "WORK-3", "content": "x"}]}, {})
+    ck(nl == {"tickets": ["WORK-3"], "prs": []}, "a memory found by likeness only adds no ticket and no PR")
+    dj = discover([], {}, {}, {"tickets": [{"key": "WORK-1", "comment": {"body": "PR #1867 changes the runner; bbm-guardrails #12"}}]})
     ck(dj["prs"] == [1867], "PR numbers in a ticket comment are found")
     ck(discover([], {}, {}) == {"tickets": [], "prs": []}, "empty evidence")
-    many = {"memories": [{"id": str(i), "is_active": True, "source_id": f"LC-{i}", "content": f"LC-{i} #{100 + i}"} for i in range(1, 12)]}
+    many = {"memories": [{"id": str(i), "is_active": True, "source_id": f"WORK-{i}", "content": f"WORK-{i} #{100 + i}"} for i in range(1, 12)]}
     big = discover([], many, {})
     ck(len(big["tickets"]) == MAX_FOUND_TICKETS and len(big["prs"]) == MAX_PRS, "discovered tickets and PRs are capped")
     ck(len(discover(["A-1", "B-2", "C-3", "D-4", "E-5"], many, {})["tickets"]) == MAX_TICKETS, "explicit tickets plus discovered ones never exceed the cap")
@@ -483,7 +490,7 @@ def _selftest() -> int:
     ck("PR #1: merged=true head_sha=fedcba987 at" in hd, "no merge commit sha from the API: the PR head sha, labelled as such")
     sha_card = render("t", "2026-07-06", [know, jira_done, rc("github", C.PASS, {"prs": [{"number": 1, "merged": True, "sha": "0123456789abcdef", "base": "main", "merged_at": "2026-07-05T00:00Z", "title": "x"}]}), prod_na])
     ck("PR #1: merged=true sha=012345678 at 2026-07-05T00:00 into main" in sha_card, "PR line carries the merge commit sha")
-    ck("RECEIPTS: knowledge PASS | jira PASS | github PASS | production NOT CHECKED" in card and "production NOT CHECKED: r" in card, "receipts and reasons")
+    ck("RECEIPTS: knowledge PASS | issue PASS | github PASS | production NOT CHECKED" in card and "production NOT CHECKED: r" in card, "receipts and reasons")
     ck("  - none found" in card and "NOTES" not in card, "no conflicts, no notes")
     many_m = [{**mem, "id": f"id{i:06d}", "content": f"memory {i}"} for i in range(8)]
     card = render("t", "2026-10-22", [rc("knowledge", C.PASS, {"memories": many_m, "articles": [{"slug": "s", "summary": "sum", "confidence": "verified", "last_verified": "2026-01-01"}], "superseded": [{"from": "aaaaaaaa11", "terminal": "bbbbbbbb22"}]}), jira_done, gh_ok, prod_na])
@@ -503,8 +510,8 @@ def _selftest() -> int:
     ck("cron daily-catalog-ingest: 0,22,44 * * * * (active), read d" in card and "alert cron_http_failure [critical]: last seen 2026-10-21T00:00, seen 9x, still open" in card, "cron and alert lines")
     ck("migration 20261008120000 x is in schema_migrations, read d" in card and "article most-comfortable-couches: webflow_last_published 2026-10-08T15:01, status published" in card and "run 896655cd (None): done, updated 2026-10-08T18:53" in card, "migration, article and run lines carry full timestamps")
     card = render("t", "2026-10-22T00:00", [rc("knowledge", C.PASS, {"memories": [], "articles": []}, reason="read OK, nothing recorded"),
-                                           rc("jira", C.NOT_CHECKED, reason="Jira down"), rc("github", C.NOT_CHECKED, applicable=False), prod_na])
-    ck("VERDICT: NOT VERIFIED" in card and "Jira down" in card and "nothing verified against GitHub or production" in card and "read OK, nothing recorded" in card, "an empty card says what it lacks")
+                                           rc("jira", C.NOT_CHECKED, reason="GitHub down"), rc("github", C.NOT_CHECKED, applicable=False), prod_na])
+    ck("VERDICT: NOT VERIFIED" in card and "GitHub down" in card and "nothing verified against GitHub or production" in card and "read OK, nothing recorded" in card, "an empty card says what it lacks")
     card = render("t", "d", [know, jira_done, pr_open, prod_na])
     ck("VERDICT: CONFLICT" in card and "PR #7: merged=false (state open" in card and "production wins ties" in card, "an unmerged PR next to a Done ticket is a conflict on the card, with the tie rule")
     mw = merge_windows([{"p": 1, "w": "abc def"}, {"p": 5, "w": "def ghi"}, {"p": 100, "w": "far PR #770 here"}])
@@ -537,7 +544,7 @@ def _selftest() -> int:
     ck(conflicts({}, [rc("knowledge", C.PASS, {"memories": [onrun]}), rc("production", C.PASS, {"articles": [art], "runs": [{**run, "updated_at": "2026-09-30T08:00"}]})]) == [], "conflicts: a date that matches a run's own last update is not a contradiction")
     sup = discover([], {"memories": [{**mem, "id": "s1", "superseded_by": "z", "content": "PR #7000 LC-7000"}]}, {})
     ck(sup == {"tickets": [], "prs": []}, "discover: a memory that has a successor contributes nothing")
-    ck("STATE (Jira, newest comment):\n  - Jira down" in render("t", "d", [know, rc("jira", C.NOT_CHECKED, reason="Jira down"), rc("github", C.NOT_CHECKED, applicable=False), prod_na]), "render: an unread Jira says why in the STATE block itself")
+    ck("STATE (GitHub issue, newest comment):\n  - GitHub down" in render("t", "d", [know, rc("jira", C.NOT_CHECKED, reason="GitHub down"), rc("github", C.NOT_CHECKED, applicable=False), prod_na]), "render: an unread issue says why in the STATE block itself")
     ck("nothing verified against GitHub or production" not in render("t", "d", [know, jira_done, rc("github", C.NOT_CHECKED, applicable=False), rc("production", C.PASS, {"alerts": [{"check_type": "x", "severity": "info", "open": False}]})]), "render: any production fact, even only an alert, is something verified")
     ck("nothing verified against GitHub or production" in render("t", "d", [know, jira_done, rc("github", C.NOT_CHECKED, applicable=False), rc("production", C.PASS, {})]), "render: with no external fact at all the card says so")
     only_art = render("t", "d", [rc("knowledge", C.PASS, {"memories": [], "articles": [{"slug": "s", "summary": "x"}]}, reason="no memories here"), jira_done, gh_ok, prod_na])

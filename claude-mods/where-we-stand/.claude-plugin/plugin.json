@@ -1,7 +1,7 @@
 {
   "name": "where-we-stand",
-  "version": "0.2.1796919511",
-  "description": "When a session starts diagnosing a recurring problem or is about to state a ticket's or article's status, looks the topic up read-only (knowledge, Jira newest comment, GitHub, production) and injects one answer card: know / state / verified | not verified | conflict. Once per topic, three per session.",
+  "version": "0.3.1798079413",
+  "description": "When a session starts diagnosing a recurring problem or is about to state a ticket's or article's status, looks the topic up read-only (knowledge, the GitHub issue's newest comment, pull requests, production) and injects one answer card: know / state / verified | not verified | conflict. Once per topic, three per session.",
   "author": {
     "name": "Brand Bridge Media"
   },
@@ -9,7 +9,7 @@
     "supabaseServer": {
       "type": "string",
       "title": "Supabase MCP server name",
-      "description": "Server name as /mcp lists it; runs the read-only lookup SQL (knowledge, production, Jira through pg_net).",
+      "description": "Server name as /mcp lists it; runs the read-only lookup SQL (knowledge, production).",
       "default": "Supabase"
     },
     "projectId": {
@@ -21,7 +21,7 @@
     "githubServer": {
       "type": "string",
       "title": "GitHub MCP server name",
-      "description": "Server name as /mcp lists it; used for read-only pull_request_read on brand-bridge-media/bbm-infrastructure.",
+      "description": "Server name as /mcp lists it; used for read-only issue_read (bbm-work, bbm-health-issues) and pull_request_read (bbm-infrastructure).",
       "default": "github"
     }
   }

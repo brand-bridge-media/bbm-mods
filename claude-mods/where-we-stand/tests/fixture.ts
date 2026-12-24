@@ -9,6 +9,10 @@ export type World = {
   tickets?: string[] // what `discover` finds
   prs?: number[]
   failSql?: string // any execute_sql whose text contains this answers isError
+  failIssue?: boolean // every issue_read answers isError
+  comments?: number // how many comments the issue says it has (default 1)
+  aliases?: string[] // what parse_issues finds: the retired Jira key of the issue
+  like?: string // and its title
   throwProcess?: boolean
   noCard?: boolean // render answers nothing
   branch?: string // what `git rev-parse --abbrev-ref HEAD` prints
@@ -46,16 +50,14 @@ export function world(on: any, w: World = {}) {
       trigger: p.cmd !== 'trigger' ? {} : w.triggers ? (w.triggers.shift() ?? {}) : (w.trigger ?? {}),
       sql_knowledge: { sql: 'SQL:knowledge' },
       sql_production: { sql: 'SQL:production', asked: { slugs: [] } },
-      sql_jira_fire: { sql: 'SQL:fire' },
-      sql_jira_collect: { sql: 'SQL:collect' },
       parse_knowledge: { evidence: { ok: !p.error, from: 'knowledge' } },
       parse_production: p.cmd === 'parse_production' && ++parses >= 2 && 'mootEvidence' in w ? { evidence: w.mootEvidence } : { evidence: { ok: !p.error, articles: [], runs: [], from: 'production' } },
       discover: { tickets: w.tickets ?? [], prs: w.prs ?? [] },
-      parse_jira: { evidence: { ok: !p.error, from: 'jira', error: p.error } },
+      parse_issues: { evidence: { ok: true, from: 'issue' }, aliases: w.aliases ?? [], like: w.like ?? '' },
       parse_prs: { evidence: { ok: !p.error, from: 'github' } },
       normalize: { kind: p.kind ?? 'diagnosis', topic: [...(p.tickets ?? []), ...(p.terms ?? []), ...(p.prs ?? []).map((n: number) => `#${n}`)].join(' '), tickets: p.tickets ?? [], terms: p.terms ?? [], prs: p.prs ?? [] },
       branch_ticket: { tickets: w.ownTicket ? [w.ownTicket] : [] },
-      moot_refs: w.mootRefsBroken ? {} : { needed: !!w.mootNeeded, tickets: ['LC-1755'], runs: ['f312eb7b'], slugs: ['best-kid-pet-friendly-sofas'] },
+      moot_refs: w.mootRefsBroken ? {} : { needed: !!w.mootNeeded, tickets: ['WORK-1755'], runs: ['f312eb7b'], slugs: ['best-kid-pet-friendly-sofas'] },
       gate: w.gate ?? {},
       t2_prs: { prs: w.t2Prs ?? [] },
       t2_order: w.t2Order ?? {},
@@ -74,15 +76,16 @@ export function world(on: any, w: World = {}) {
     if (e.tool === 'pull_request_read' && e.args?.method === 'get_check_runs') return { value: { isError: false, content: [{ type: 'text', text: '{"total_count":1,"check_runs":[{"name":"tests","status":"completed","conclusion":"failure","id":1}]}' }] } } as any
     if (e.tool === 'pull_request_read') return { value: { isError: false, content: [{ type: 'text', text: '{"state":"closed","merged":true}' }] } } as any
     if (e.tool === 'list_edge_functions') return { value: env([{ slug: 'catalog-ingest', version: 3, updated_at: 1 }]) } as any
-    if (q === 'SQL:fire') return { value: env([{ k: 'LC-1', kind: 'c', req: 7 }, { k: 'LC-1', kind: 'i', req: 8 }]) } as any
-    if (q === 'SQL:collect') return { value: env([{ id: 7 }, { id: 8 }]) } as any
+    if (e.tool === 'issue_read' && w.failIssue) return { value: { isError: true, content: [{ type: 'text', text: 'boom' }] } } as any
+    if (e.tool === 'issue_read' && e.args?.method === 'get') return { value: { isError: false, content: [{ type: 'text', text: JSON.stringify({ issue: { state: 'open', comments: w.comments ?? 1 } }) }] } } as any
+    if (e.tool === 'issue_read') return { value: { isError: false, content: [{ type: 'text', text: '{"comments":[]}' }] } } as any
     return { value: env([{ j: {} }]) } as any
   })
   on('tool.call', (_$: any, e: any) => { reached.push(e); return { result: 'ok', text: 'ok' } as any })
   return { toasts, cmds, mcp, reached, fail }
 }
 
-export const JIRA = { tool: 'mcp__Atlassian__getJiraIssue', issueIdOrKey: 'LC-1345' } as any
+export const ISSUE = { tool: 'mcp__github__issue_read', method: 'get', owner: 'brand-bridge-media', repo: 'bbm-work', issue_number: 1345 } as any
 export const DIAG = { tool: 'mcp__Supabase__execute_sql', project_id: 'p', query: "select * from pipeline_health_log where details ilike '%catalog-ingest%'" } as any
-export const TICKET_TRIGGER = { kind: 'ticket-status', topic: 'LC-1345', tickets: ['LC-1345'], terms: [] }
+export const TICKET_TRIGGER = { kind: 'ticket-status', topic: 'WORK-1345', tickets: ['WORK-1345'], terms: [] }
 export const DIAG_TRIGGER = { kind: 'diagnosis', topic: 'catalog-ingest', tickets: [], terms: ['catalog-ingest'] }

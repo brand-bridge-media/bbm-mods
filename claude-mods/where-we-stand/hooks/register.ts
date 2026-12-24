@@ -14,17 +14,18 @@ import { parseOut, runArgs, toolPayload } from './py'
 //   * three more ways in, none of them capped by the three-card limit: the session's OWN ticket (read from its
 //     branch name) on the first tool call, the `lookup` tool (on demand), and the gate in ./gate.ts, which sends a
 //     reply that states a status without a card back to this tool;
-//   * the whole lookup is read-only: SELECTs, the pg_net GETs wws builds (Jira), list_edge_functions and
-//     pull_request_read. The Jira credential is built inside the database and never leaves it;
+//   * the whole lookup is read-only: SELECTs, list_edge_functions, issue_read (bbm-work and bbm-health-issues)
+//     and pull_request_read. No credential is built or read here;
 //   * fails open: any error means no card, never a blocked or slowed tool call beyond the time-box.
 const SCRIPT = 'where-we-stand.py'
 const STORE_KEY = 'where-we-stand.session'
 const MAX_CARDS = 3
 const NUDGE = (why: string) =>
-  `[mod:where-we-stand] The lookup could not read the database from the hook (${why}); no card. Treat every status as NOT CHECKED, or read the source yourself: the Jira issue's newest comment, refresh_runs / articles, pull_request_read.`
+  `[mod:where-we-stand] The lookup could not read the database from the hook (${why}); no card. Treat every status as NOT CHECKED, or read the source yourself: the GitHub issue's newest comment, refresh_runs / articles, pull_request_read.`
 const MAX_PRS = 5
 const MAX_TRIES = 2 // a lookup that produced no card is retried once more, not forever
-const JIRA_WAIT_TRIES = 3
+const ISSUE_REPO: Record<string, string> = { WORK: 'bbm-work', HEALTH: 'bbm-health-issues' }
+const COMMENT_PAGE = 100 // the same page size wws_moot.COMMENT_PAGE counts with
 const REPO = { owner: 'brand-bridge-media', repo: 'bbm-infrastructure' }
 
 type Opts = { supabaseServer?: string; projectId?: string; githubServer?: string }
@@ -148,23 +149,41 @@ async function edgeFunctions($: any, o: Opts): Promise<any[]> {
   }
 }
 
-async function jiraSlice($: any, o: Opts, tickets: string[]): Promise<unknown> {
-  if (!tickets.length) return { ok: true, tickets: [] }
-  const fire = await py($, { cmd: 'sql_jira_fire', tickets })
-  if (!fire?.sql) return (await py($, { cmd: 'parse_jira', error: 'Jira query not built' }))?.evidence
-  const fired = await sql($, o, fire.sql)
-  if (!fired.rows) return (await py($, { cmd: 'parse_jira', error: fired.error }))?.evidence
-  const ids = fired.rows.map((r: any) => r.req).filter((r: unknown) => r !== null && r !== undefined)
-  let got: { rows?: any[]; error?: string } = { rows: [] }
-  for (let i = 0; i < JIRA_WAIT_TRIES; i++) {
-    // pg_sleep through the same MCP: pg_net answers after the statement commits, and hooks have no timer.
-    await sql($, o, 'select pg_sleep(3)')
-    const q = await py($, { cmd: 'sql_jira_collect', req_ids: ids })
-    got = q?.sql ? await sql($, o, q.sql) : { error: 'collect query not built' }
-    if (!got.rows || got.rows.length >= ids.length) break
+type Issue = { key: string; issue?: string; comments?: string; error?: string }
+
+// One issue and the LAST page of its comments (GitHub lists them oldest first), so the newest is always read. A key with no
+// GitHub repo (a retired Jira key) is not fetched; the .py names it as such.
+async function readIssue($: any, o: Opts, key: string): Promise<Issue | undefined> {
+  const [prefix, n] = key.split('-')
+  const repo = ISSUE_REPO[prefix]
+  if (!repo) return undefined
+  const args = { owner: REPO.owner, repo, issue_number: Number(n) }
+  const call = async (extra: Record<string, unknown>) => {
+    const res = await mcpCall($, o, 'github', o.githubServer || 'github', 'issue_read', { ...args, ...extra })
+    if (res.isError) throw new Error('issue_read returned an error')
+    return textOf(res.content)
   }
-  if (!got.rows) return (await py($, { cmd: 'parse_jira', error: got.error }))?.evidence
-  return (await py($, { cmd: 'parse_jira', tickets, fired: fired.rows, collected: got.rows }))?.evidence
+  try {
+    const issue = await call({ method: 'get' })
+    const d = JSON.parse(issue)
+    const total = Number((d?.issue ?? d)?.comments ?? 0)
+    if (!total) return { key, issue }
+    return { key, issue, comments: await call({ method: 'get_comments', perPage: COMMENT_PAGE, page: Math.ceil(total / COMMENT_PAGE) }) }
+  } catch (e) {
+    return { key, error: String((e as Error)?.message ?? e).slice(0, 80) }
+  }
+}
+
+type Issues = { evidence: any; aliases: string[]; like: string }
+
+async function issueSlice($: any, o: Opts, tickets: string[], have: Issue[]): Promise<Issues> {
+  for (const key of tickets) {
+    if (have.some(i => i.key === key)) continue
+    const got = await readIssue($, o, key)
+    if (got) have.push(got)
+  }
+  const r = await py($, { cmd: 'parse_issues', tickets, items: have })
+  return { evidence: r?.evidence, aliases: Array.isArray(r?.aliases) ? r.aliases : [], like: typeof r?.like === 'string' ? r.like : '' }
 }
 
 async function githubSlice($: any, o: Opts, prs: number[]): Promise<unknown> {
@@ -242,20 +261,23 @@ async function lookup($: any, o: Opts, t: Topic): Promise<{ card: string; entry?
     if (!out?.card) return undefined
     return { card: `[mod:where-we-stand] ${out.card}`, entry: { topic: t.topic, tickets: [], terms: [], prs: t.prs.slice(0, MAX_PRS), at: Date.now(), moot: out.moot } }
   }
-  const k = await py($, { cmd: 'sql_knowledge', terms: t.terms, tickets: t.tickets })
+  // The named issues first: a memory knows an old one by its Jira key and a new one only by what it is about.
+  const read: Issue[] = []
+  const own = t.tickets.length ? await issueSlice($, o, t.tickets, read) : { aliases: [], like: '' }
+  const k = await py($, { cmd: 'sql_knowledge', terms: t.terms, tickets: [...t.tickets, ...own.aliases], like: own.like })
   const kr = k?.sql ? await sql($, o, k.sql) : { error: 'knowledge query not built' }
   const knowledge = (await py($, { cmd: 'parse_knowledge', ...kr, terms: t.terms, tickets: t.tickets }))?.evidence
 
   const p = await py($, { cmd: 'sql_production', terms: t.terms, tickets: t.tickets, kind: t.kind })
   const pr = p?.sql ? await sql($, o, p.sql) : { error: 'production query not built' }
   // Knowledge AND production both unreadable: the database is unreachable from this hook, and a card of four NOT CHECKED
-  // receipts says nothing. Say so in one line and stop spending calls (Jira and the function list go through it too).
+  // receipts says nothing. Say so in one line and stop spending calls (the function list goes through it too).
   if (kr.error && pr.error) return { card: NUDGE(kr.error), broken: true }
   const fns = t.terms.length ? await edgeFunctions($, o) : []
   const production = (await py($, { cmd: 'parse_production', ...pr, asked: p?.asked ?? {}, terms: t.terms, functions_raw: fns }))?.evidence
 
   const found = (await py($, { cmd: 'discover', tickets: t.tickets, knowledge, production })) ?? { tickets: t.tickets, prs: [] }
-  const jira = await jiraSlice($, o, found.tickets ?? t.tickets)
+  const jira = (await issueSlice($, o, found.tickets ?? t.tickets, read)).evidence
   // A second look once the tickets are read: PR numbers in their newest comments are cited evidence too.
   const again = (await py($, { cmd: 'discover', tickets: t.tickets, knowledge, production, jira })) ?? found
   const prList = [...new Set([...(t.prs ?? []), ...(again.prs ?? found.prs ?? [])])].slice(0, MAX_PRS)
@@ -315,7 +337,7 @@ async function nudgeOnce($: any, m: Made): Promise<string | undefined> {
   return m.text
 }
 
-// The ticket the session's own branch names (lc1893-... -> LC-1893), or undefined.
+// The ticket the session's own branch names (work3089-... -> WORK-3089), or undefined.
 async function ownTicket($: any): Promise<string | undefined> {
   try {
     const r = await $.process.run(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], { timeoutMs: 10_000 })
@@ -370,7 +392,7 @@ export const register: Register = (on, options) => {
         inputSchema: {
           type: 'object',
           properties: {
-            tickets: { type: 'array', items: { type: 'string' }, description: 'Jira keys, e.g. LC-1345' },
+            tickets: { type: 'array', items: { type: 'string' }, description: 'GitHub issue keys: WORK-<n> (bbm-work) or HEALTH-<n> (bbm-health-issues), e.g. WORK-3086' },
             prs: { type: 'array', items: { type: 'number' }, description: 'PR numbers of this repo, e.g. 2065; reads each from GitHub (merged, base, sha)' },
             terms: { type: 'array', items: { type: 'string' }, description: 'lowercase slugs, job names or error classes, e.g. most-comfortable-couches, catalog-ingest' },
             kind: { type: 'string', enum: ['ticket-status', 'diagnosis', 'article-status'], description: 'article-status when a term is an article slug or run id' },
@@ -383,7 +405,7 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: 'mcp__where-we-stand__lookup' }, async ($, e: any) => {
     const t = await py($, { cmd: 'normalize', tickets: e.tickets, terms: e.terms, prs: e.prs, kind: e.kind })
-    if (!t?.topic) return { result: '[mod:where-we-stand] Give at least one valid Jira key (tickets), slug / job name (terms) or PR number (prs).' }
+    if (!t?.topic) return { result: '[mod:where-we-stand] Give at least one issue key such as WORK-3086 (tickets), slug / job name (terms) or PR number (prs).' }
     busy = true
     try {
       const made = await produce($, o, t, false)
@@ -392,9 +414,11 @@ export const register: Register = (on, options) => {
       busy = false
     }
   }).catch(($, e, next) => next(e))
-  on('tool.call', { tool: /^mcp__.*__(execute_sql|getJiraIssue|fetchJiraIssue)$/ }, async ($, e, next) => {
+  on('tool.call', { tool: /^(?:Bash|mcp__.*__(?:execute_sql|issue_read))$/ }, async ($, e, next) => {
     const ran = await next(e)
     if (busy || ran.deny !== undefined || ran.isError) return ran
+    // Bash is only interesting when it reads an issue; every other command must cost nothing.
+    if (e.tool === 'Bash' && !/gh api[\s\S]*\/issues\/\d/.test(String((e as any).command ?? ''))) return ran
     busy = true
     try {
       const t = await py($, { cmd: 'trigger', ...toolPayload(e as any) })

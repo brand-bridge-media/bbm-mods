@@ -10,8 +10,10 @@ Why it is narrow. A card on every tool call would be read as noise within a day 
 ignored, which is the failure CLAUDE.md section 1 already describes (knowledge existed,
 nothing delivered it). So a call triggers only on a RECOGNISED shape:
 
-  ticket-status    a Jira issue read (getJiraIssue / fetchJiraIssue) of one key -- the moment a
-                   session is about to say what state a ticket is in (the LC-1345 shape).
+  ticket-status    a read of one GitHub issue in bbm-work or bbm-health-issues (issue_read, or `gh api` in Bash) -- the
+                   moment a session is about to say what state a ticket is in (the LC-1345 shape). Jira is retired.
+  new field        a search of information_schema.columns by LIKE, or of the constraint catalog: the lookup that comes just
+                   before proposing a column that may already exist (bbm-work#437). Carded as a diagnosis of that name.
   diagnosis        a SELECT on an alert / cron / http-response surface that names a job or error
                    class in a string literal (the catalog-ingest 546 shape). No literal, no card.
   article-status   a SELECT on refresh_runs / articles that names a slug or an 8-hex run id (the
@@ -29,7 +31,11 @@ import sys
 
 TICKET = re.compile(r"^[A-Z][A-Z0-9]{1,9}-\d{1,6}$")
 TICKET_ANY = re.compile(r"\b[A-Z][A-Z0-9]{1,9}-\d{1,6}\b")
-JIRA_READ_TOOL = re.compile(r"(?:^|__)(?:getJiraIssue|fetchJiraIssue)$")
+ISSUE_READ_TOOL = re.compile(r"(?:^|__)issue_read$")
+OWNER = "brand-bridge-media"
+REPO_KEY = {"bbm-work": "WORK", "bbm-health-issues": "HEALTH"}  # the key a session, a branch and a memory use for an issue
+GH_ISSUE = re.compile(r"\brepos/" + OWNER + r"/(" + "|".join(REPO_KEY) + r")/issues/(\d{1,6})\b")
+GH_WRITE = re.compile(r"\s(?:-X|--method|-f|-F|--field|--raw-field|--input)\b")
 SQL_TOOL = re.compile(r"(?:^|__)execute_sql$")
 
 DIAGNOSIS_SURFACE = re.compile(
@@ -37,6 +43,9 @@ DIAGNOSIS_SURFACE = re.compile(
     r"check_knowledge_health|alert_state)\b", re.IGNORECASE)
 STATUS_SURFACE = re.compile(r"\b(?:from|join)\s+(?:public\.)?(?:refresh_runs|articles)\b", re.IGNORECASE)
 KNOWLEDGE_SURFACE = re.compile(r"\b(?:from|join)\s+(?:public\.)?knowledge_(?:memories|articles)\b", re.IGNORECASE)
+COLUMN_SEARCH = re.compile(r"\binformation_schema\.columns\b", re.IGNORECASE)
+CONSTRAINT_SEARCH = re.compile(r"\bpg_(?:constraint|get_constraintdef)\b", re.IGNORECASE)
+LIKE_LITERAL = re.compile(r"\bi?like\s+'%?([a-z0-9][a-z0-9_.-]{3,59})%?'", re.IGNORECASE)
 WRITE_WORD = re.compile(r"\b(?:insert|update|delete|alter|drop|create|truncate|grant|revoke)\b", re.IGNORECASE)
 LITERAL = re.compile(r"'([^'\\]{3,80})'")
 TERM = re.compile(r"^[a-z0-9][a-z0-9_.-]{2,59}$")
@@ -68,16 +77,31 @@ def _terms(query: str, want_run_ids: bool) -> list[str]:
     return found[:MAX_TERMS]
 
 
+def _issue_key(tool_name: str, tool_input: dict) -> str:
+    """`WORK-12` when this call reads exactly one issue of ours, else ''. A command that writes, or that reads several
+    issues (a census), is not a status read."""
+    if ISSUE_READ_TOOL.search(tool_name):
+        repo, n = str(tool_input.get("repo") or ""), str(tool_input.get("issue_number") or "")
+        if tool_input.get("owner") == OWNER and repo in REPO_KEY and re.fullmatch(r"\d{1,6}", n):
+            return f"{REPO_KEY[repo]}-{n}"
+        return ""
+    if tool_name == "Bash":
+        command = str(tool_input.get("command") or "")
+        found = set(GH_ISSUE.findall(command))
+        if "gh api" in command and len(found) == 1 and not GH_WRITE.search(command):
+            repo, n = found.pop()
+            return f"{REPO_KEY[repo]}-{n}"
+    return ""
+
+
 def classify(tool_name: str, tool_input: dict) -> dict:
     """{} when this call is not a trigger, else {kind, topic, tickets, terms} (+ `seen` for a
     knowledge read, which is never a trigger)."""
     tool_name = str(tool_name or "")
     tool_input = tool_input if isinstance(tool_input, dict) else {}
-    if JIRA_READ_TOOL.search(tool_name):
-        key = str(tool_input.get("issueIdOrKey") or tool_input.get("issueKey") or "").strip().upper()
-        if TICKET.match(key):
-            return {"kind": "ticket-status", "topic": key, "tickets": [key], "terms": []}
-        return {}
+    key = _issue_key(tool_name, tool_input)
+    if key:
+        return {"kind": "ticket-status", "topic": key, "tickets": [key], "terms": []}
     if not SQL_TOOL.search(tool_name):
         return {}
     query = str(tool_input.get("query") or "")
@@ -85,6 +109,9 @@ def classify(tool_name: str, tool_input: dict) -> dict:
         return {"seen": _terms(query, False) + sorted(set(TICKET_ANY.findall(query)))}
     if WRITE_WORD.search(query):
         return {}
+    if COLUMN_SEARCH.search(query) or CONSTRAINT_SEARCH.search(query):
+        terms = ([t.lower() for t in LIKE_LITERAL.findall(query)][:MAX_TERMS] if COLUMN_SEARCH.search(query) else _terms(query, False))
+        return {"kind": "diagnosis", "topic": " ".join(terms), "tickets": [], "terms": terms} if terms else {}
     if DIAGNOSIS_SURFACE.search(query):
         terms = _terms(query, False)
         if terms:
@@ -106,13 +133,25 @@ def _selftest() -> int:
         if not cond:
             fails.append(msg)
 
-    t = classify("mcp__Atlassian__getJiraIssue", {"issueIdOrKey": "lc-1345"})
-    ck(t.get("kind") == "ticket-status" and t["tickets"] == ["LC-1345"] and t["topic"] == "LC-1345",
-       "a Jira issue read triggers ticket-status with the upper-cased key")
-    ck(classify("mcp__x__fetchJiraIssue", {"issueKey": "LCH-9"}).get("tickets") == ["LCH-9"], "issueKey spelling")
-    ck(classify("mcp__x__getJiraIssue", {"issueIdOrKey": "1234"}) == {}, "a numeric id is not a key: no trigger")
-    ck(classify("mcp__x__getJiraIssue", {"issueIdOrKey": "LC-1; drop"}) == {}, "a key with trailing junk never triggers")
-    ck(classify("mcp__x__searchJiraIssuesUsingJql", {"jql": "project = LC"}) == {}, "a JQL census is not a status read")
+    rd = {"method": "get", "owner": OWNER, "repo": "bbm-work", "issue_number": 1345}
+    t = classify("mcp__GitHub_Custom__issue_read", rd)
+    ck(t == {"kind": "ticket-status", "topic": "WORK-1345", "tickets": ["WORK-1345"], "terms": []}, "an issue read triggers ticket-status with its key")
+    ck(classify("mcp__x__issue_read", {**rd, "repo": "bbm-health-issues", "issue_number": "9"}).get("tickets") == ["HEALTH-9"], "the health repo has its own key")
+    ck(classify("mcp__x__issue_read", {**rd, "repo": "bbm-content"}) == {} and classify("mcp__x__issue_read", {**rd, "owner": "x"}) == {}, "an issue of another repo or owner: no trigger")
+    ck(classify("mcp__x__issue_read", {**rd, "issue_number": "1; drop"}) == {} and classify("mcp__x__issue_read", {**rd, "issue_number": None}) == {}, "a number with trailing junk, or none, never triggers")
+    ck(classify("mcp__x__issue_write", rd) == {} and classify("mcp__x__list_issues", rd) == {}, "a write or a census is not a status read")
+    gh = "gh api repos/brand-bridge-media/bbm-work/issues/3086"
+    ck(classify("Bash", {"command": gh + " --jq .body; " + gh + "/comments"}).get("tickets") == ["WORK-3086"], "one issue read with gh, twice, is one status read")
+    ck(classify("Bash", {"command": gh + "; gh api repos/brand-bridge-media/bbm-work/issues/9"}) == {}, "two issues in one command are a census")
+    ck(all(classify("Bash", {"command": gh + "/comments" + w}) == {} for w in (" -f body=x", " -X POST", " --method PATCH", " -F a=b", " --input x", " --field a=b", " --raw-field a=b")), "a gh write is not a read")
+    ck(classify("Bash", {"command": "echo repos/brand-bridge-media/bbm-work/issues/3"}) == {}, "a path with no gh api call reads nothing")
+    ck(classify("mcp__x__getJiraIssue", {"issueIdOrKey": "LC-1"}) == {}, "Jira is retired: no trigger")
+    col = "select column_name from information_schema.columns where table_schema = 'public' and column_name ilike '%Ceased%'"
+    ck(classify("mcp__S__execute_sql", {"query": col}) == {"kind": "diagnosis", "topic": "ceased", "tickets": [], "terms": ["ceased"]}, "a search for a column by name asks what is known about it")
+    ck(classify("mcp__S__execute_sql", {"query": "select * from information_schema.columns where table_name = 'brand-x_y'"}) == {}, "listing one table's columns is not a proposal")
+    ck(classify("mcp__S__execute_sql", {"query": "select pg_get_constraintdef(oid) from pg_constraint where conname = 'brands_status_check'"}).get("terms") == ["brands_status_check"], "a constraint read names the field")
+    ck(classify("mcp__S__execute_sql", {"query": "select * from pg_constraint where conname = 'deadbeef'"}) == {}, "a run id is not a field name")
+    ck(classify("mcp__S__execute_sql", {"query": "select * from pg_constraint"}) == {}, "with no name there is no topic")
     ck(classify("Bash", {"command": "ls"}) == {}, "a non-SQL, non-Jira tool never triggers")
 
     q = "select * from pipeline_health_log where alert_type = 'cron_http_failure' and details ilike '%catalog-ingest%'"

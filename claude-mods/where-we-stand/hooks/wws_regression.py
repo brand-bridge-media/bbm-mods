@@ -97,7 +97,7 @@ def _selftest() -> int:
         dark = copy.deepcopy(fx["evidence"])
         dark["jira"] = {"ok": False, "error": "timeout"}
         c3, v3, r3 = build(fx, dark)
-        ck(v3 != "verified" and "jira NOT CHECKED" in c3, f"{name}: with Jira unread the card is never 'verified' and says which source was not read")
+        ck(v3 != "verified" and "issue NOT CHECKED" in c3, f"{name}: with the ticket unread the card is never 'verified' and says which source was not read")
         # The card is built by code: every comment it quotes is a substring of what the API returned.
         for t in (fx["evidence"].get("jira") or {}).get("tickets") or []:
             body = " ".join(str((t.get("comment") or {}).get("body") or "").split())
