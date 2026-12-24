@@ -30,6 +30,8 @@ MODE. paths.json `mode`: `shadow` (the default while it beds in) only warns, wit
 EXEMPT. A PR title that STARTS with an exempt key, or a branch named `<key without the dash>-...` (incidents, LC-2484's
 work). Exempt keys come from hooks/exempt.json (`prefixes`: whole projects, `keys`: single tickets; LCH-794); an
 unreadable file means LCH only, as before.
+WHICH LIST. Before a PR is held, main's current copy of paths.json is fetched and decides; the bundled copy is the
+fallback (rules_source.py, bbm-work#2874).
 Pushing a branch is never gated: sessions push to save work in an ephemeral container.
 
 WHAT IT CANNOT SEE. A PreToolUse hook gets no transcript, so register.ts records the Supabase reads this gate
@@ -70,6 +72,12 @@ DESK, REQUEST_TYPE = "ci-speed", "speed-review"  # track_desks.track and its req
 SQL_TOOL = re.compile(r"^mcp__Supabase\w*__execute_sql$")
 # One list defines "approved", shared with plan_stage.py (LC-2265 desk item 1).
 APPROVED = ("accepted", "ship_after_fixes")
+# bbm-work#2874: the desk's one-line answer when main gates none of the files it was asked about ("No review needed: ...",
+# with or without the desk's verdict line in front). Its verdict is `accepted` so older mod copies unblock, but nobody
+# reviewed anything: it is neither a permit (plan_stage.py) nor a review (missing_evidence). One rule for both; it reads
+# the text as stored and as JSON inside JSON, where a line break is backslashes and an n.
+_GAP = r"(?:[\s.,;:*_-]|\\+[nrt])*"
+NO_REVIEW = _GAP + r"(?:LCH-600-Review:" + _GAP + r"\w+" + _GAP + r")?No review needed\b"
 TICKET = re.compile(r"\b([A-Z][A-Z0-9]+)-(\d+)\b")
 BRANCH_TICKET = re.compile(r"^([a-z][a-z0-9]*?)-?(\d+)-", re.I)
 BOARD_DOC = "scripts/track-requests/README.md (LCH-600 review: .github/MERGE-QUEUE.md)"
@@ -496,8 +504,8 @@ def _count(v) -> int:
 
 
 READ_ROW = ("select r.id, r.track, r.ticket_key, r.status, r.responses, r.closed_by, r.asked_by_session, "
-            "m.author_session as answered_by, m.payload->>'verdict' as verdict from public.track_requests r "
-            "left join lateral (select author_session, payload from public.track_request_messages where request_id = "
+            "m.author_session as answered_by, m.payload->>'verdict' as verdict, left(m.body, 200) as answer "
+            "from public.track_requests r left join lateral (select author_session, payload, body from public.track_request_messages where request_id = "
             "r.id and kind = 'response' order by seq desc limit 1) m on true where r.id = {id};")
 
 
@@ -561,12 +569,16 @@ def missing_evidence(lines: list[tuple[str, str]], rows: list[dict], tickets: se
         elif _count(row.get("responses")) < 1:
             gaps.append(f"request {val}: closed with no answer from the desk. That is a skip, not a review: use "
                         "`LCH-600-Review: skipped <reason>`")
-        elif "verdict" not in row or "answered_by" not in row:
+        elif not {"verdict", "answered_by", "answer"} <= set(row):
             gaps.append(f"request {val}: the read does not show the desk's verdict and who gave it. Re-read it with {read}")
         elif row.get("verdict") not in APPROVED:
             gaps.append(f"request {val}: the desk's last answer is `{row.get('verdict')}`, not accepted or "
                         "ship_after_fixes. Closing it does not turn that into an approval: fix what it asked, then "
                         f"`follow_up({val}, ...)` for a re-check")
+        elif re.match(NO_REVIEW, str(row.get("answer") or ""), re.I):
+            gaps.append(f"request {val}: the desk answered `No review needed` for the files it was asked about, so nobody "
+                        f"reviewed this PR, and main's list gates files it changes. `follow_up({val}, ...)` naming those "
+                        "files and the branch for a real review")
         elif not row.get("answered_by") or row.get("answered_by") == row.get("asked_by_session"):
             gaps.append(f"request {val}: the answer was written by the session that asked. The desk answers, not "
                         "the asker")
@@ -919,20 +931,32 @@ def bash_decide(payload: dict, rules: dict, run=_run) -> dict | None:
     return decide(g, changed_files(g, r, run), bash_rules(rules))
 
 
+def remembered(run):
+    """The same git question is asked once: a PR is judged with two lists, and must not be fetched twice."""
+    seen: dict = {}
+
+    def ask(argv: list) -> tuple[int, str]:
+        key = tuple(argv)
+        if key not in seen:
+            seen[key] = run(argv)
+        return seen[key]
+    return ask
+
+
 def main() -> int:
     try:
         payload = json.load(sys.stdin)
         tool = str(payload.get("tool_name") or "")
-        rules = load_rules()
-        if tool == "Bash":
-            out = bash_decide(payload, rules)
-            if out:
-                print(json.dumps(out))
+        rules, run = load_rules(), remembered(_run)
+
+        def answer(rules: dict) -> dict | None:
+            if tool == "Bash":
+                return bash_decide(payload, rules, run)
+            return decide(payload, changed_files(payload, payload_rules(payload, rules), run), rules)
+        if tool != "Bash" and not tool.endswith(("__create_pull_request", "__update_pull_request")):
             return 0
-        if not tool.endswith(("__create_pull_request", "__update_pull_request")):
-            return 0
-        r = payload_rules(payload, rules)
-        out = decide(payload, changed_files(payload, r), rules)
+        import rules_source  # here, not at the top: the CI step loads this file from main without its siblings
+        out = rules_source.decide(sys.modules[__name__], rules, answer)
         if out:
             print(json.dumps(out))
         return 0
@@ -968,9 +992,10 @@ def _board(*rows, tool=SQL, query=None):
 
 
 def _req(rid=7, status="closed", responses=1, track="ci-speed", closed_by="asker", verdict="accepted",
-         answered_by="session_desk", asked_by="session_me", ticket="LC-1"):
+         answered_by="session_desk", asked_by="session_me", ticket="LC-1", answer="Build it."):
     return {"id": rid, "track": track, "ticket_key": ticket, "status": status, "responses": responses,
-            "closed_by": closed_by, "asked_by_session": asked_by, "answered_by": answered_by, "verdict": verdict}
+            "closed_by": closed_by, "asked_by_session": asked_by, "answered_by": answered_by, "verdict": verdict,
+            "answer": answer}
 
 
 def cli_mode(argv: list[str]) -> str:

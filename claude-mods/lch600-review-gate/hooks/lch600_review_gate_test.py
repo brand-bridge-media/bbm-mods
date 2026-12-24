@@ -861,8 +861,9 @@ def run(m) -> int:
     me = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lch600-review-gate.py")
 
     def cli(stdin):
+        # No git on PATH: the built-in list decides, so neither the network nor a change on main can move these checks.
         r = subprocess.run([sys.executable, "-I", me], input=stdin, capture_output=True, text=True,
-                           timeout=30, cwd=tempfile.gettempdir())
+                           timeout=30, cwd=tempfile.gettempdir(), env=dict(os.environ, PATH="/nonexistent"))
         return r.returncode, r.stdout.strip()
     check("cli: other tool is silent", cli(json.dumps({"tool_name": "mcp__github__merge_pull_request"})), (0, ""))
     rc, out = cli(json.dumps({"tool_name": "mcp__github__create_pull_request",
@@ -899,6 +900,25 @@ def run(m) -> int:
     check("cli mode: selftest", cli_mode(["x", "--selftest"]), "selftest")
     check("cli mode: hook by default", cli_mode(["x"]), "hook")
     check("replay cli: --since honoured", "--since=2026-11-17" in seen_since[-2], True)
+
+    # bbm-work#2874: a "No review needed" answer is not a review.
+    for lead in ("", "LCH-600-Review: accepted. ", "LCH-600-Review: accepted\n"):
+        gap = " ".join(missing_evidence([("request", "7")], _board(_req(answer=lead + "No review needed: docs/a.md"))))
+        check(f"PR stage: no-review-needed after {lead!r} is not a review", "nobody reviewed this PR" in gap, True)
+    check("PR stage: a real answer that mentions the words is a review", missing_evidence(
+        [("request", "7")], _board(_req(answer="LCH-600-Review: accepted. Build it. No review needed for the docs."))), [])
+    bare = _req()
+    del bare["answer"]
+    check("PR stage: a read without the answer text is asked for again",
+          "does not show the desk's verdict" in " ".join(missing_evidence([("request", "7")], _board(bare))), True)
+
+    # bbm-work#2874: a PR judged with two lists asks git each question once.
+    asked = []
+    ask = remembered(lambda argv: asked.append(argv) or (0, argv[0]))
+    check("remembered: answers pass through, repeats are not asked again",
+          ([ask(["a"]), ask(["b"]), ask(["a"])], asked), ([(0, "a"), (0, "b"), (0, "a")], [["a"], ["b"]]))
+    check("cli: a hold names the list that decided", '"permissionDecision": "deny"' in out 
+          and "File list used: the copy built into this mod" in out, True)
 
     passed = sum(ok for _, ok in results)
     print(f"selftest: {passed}/{len(results)} checks passed")

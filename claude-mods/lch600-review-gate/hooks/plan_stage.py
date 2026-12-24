@@ -19,7 +19,8 @@ a short "does the diff match the plan" check, so the total review time does not 
 SCOPE TEST. The same file list as the PR gate, so the two can never disagree about what is speed-sensitive. Files
 the PR gate passes as pure additions (a new dispatch-only test workflow, a new risk_tiers row, a selftest block)
 and generated files are never asked about here: they are registrations, not designs. Exempt: a branch named
-`lch<N>-...` (LC-2484's own work and incidents), the same exemption the PR gate uses.
+`lch<N>-...` (LC-2484's own work and incidents), the same exemption the PR gate uses. Before an edit is held, main's
+current copy of the list is fetched and decides (rules_source.py, bbm-work#2874).
 
 MODE. paths.json `plan.mode`: `enforce` (shipped, operator decision 2026-11-19: no shadow week) denies the edit;
 `shadow` is the kill switch short of disabling the mod: one `SHADOW would-ask-plan` note per session, until
@@ -100,6 +101,9 @@ def _failed(text: str) -> bool:
 
 VERDICT = re.compile(r'\\?"verdict\\?"\s*:\s*\\?"(accepted|ship_after_fixes|not_yet|needs_info)\\?"')
 MESSAGES = re.compile(r"track_request_messages", re.I)
+# bbm-work#2874: the desk's one-line answer when main gates none of the plan's files. It is about those files only, so it
+# never opens the others: with main's list the named files pass without a permit anyway.
+NO_REVIEW = re.compile(r'\\*"body\\*"\s*:\s*\\*"' + gate.NO_REVIEW, re.I)
 
 
 def permit(rows: list[dict]) -> str:
@@ -117,7 +121,7 @@ def permit(rows: list[dict]) -> str:
         elif SQL_TOOL.match(name) and MESSAGES.search(q) and "ci-speed" in text:
             # The newest read decides: a later not_yet after an earlier accept takes the permit back.
             verdicts = VERDICT.findall(text)
-            if verdicts:
+            if len(verdicts) > len(NO_REVIEW.findall(text)):
                 state = "granted" if set(verdicts) <= set(gate.APPROVED) else "posted"
     # Urgent skip: this session's own GitHub issue comment that STARTS with the skip marker, counted only when
     # GitHub returned the new comment's id (the write landed).
@@ -250,7 +254,10 @@ def main() -> int:
         payload = json.load(sys.stdin)
         if str(payload.get("tool_name") or "") not in EDIT_TOOLS:
             return 0
-        out = decide(payload, gate.load_rules())
+        import rules_source  # here, not at the top: rules_source loads this file for its desk command
+        inp = payload.get("tool_input") or {}
+        near = os.path.dirname(os.path.abspath(str(inp.get("file_path") or inp.get("notebook_path") or "")))
+        out = rules_source.decide(gate, gate.load_rules(), lambda rules: decide(payload, rules), near)
         if out:
             print(json.dumps(out))
         return 0
@@ -348,6 +355,24 @@ def _selftest() -> int:
           permit(_row_calls(posted, (sql, read_q, answer("accepted")), (sql, read_q, answer("not_yet")))), "posted")
     check("newest read decides: accepted after not_yet grants",
           permit(_row_calls(posted, (sql, read_q, answer("not_yet")), (sql, read_q, answer("accepted")))), "granted")
+    # bbm-work#2874: "No review needed" covers the files it names, never every gated file.
+    def none_needed(verdict="accepted", body="No review needed: docs/a.md"):
+        return json.dumps({"result": json.dumps([{"request_id": 6, "verdict": verdict, "track": "ci-speed", "body": body}])})
+    check("not granted: a no-review-needed answer", permit(_row_calls(posted, (sql, read_q, none_needed()))), "posted")
+    check("not granted: no-review-needed with nothing posted", permit(_row_calls((sql, read_q, none_needed()))), "none")
+    check("not granted: no-review-needed read as plain rows", permit(_row_calls(posted, (sql, read_q,
+          json.dumps([{"verdict": "accepted", "track": "ci-speed", "body": "no review needed."}])))), "posted")
+    for lead in ("LCH-600-Review: accepted. ", "LCH-600-Review: accepted\n", "**LCH-600-Review: accepted.** ", " \n"):
+        check(f"not granted: no-review-needed after {lead!r}", permit(_row_calls(posted, (sql, read_q,
+              none_needed(body=lead + "No review needed: docs/a.md")))), "posted")
+    check("granted: a verdict line, then a real answer", permit(_row_calls(posted, (sql, read_q,
+          none_needed(body="LCH-600-Review: accepted. Build it. No review needed for the docs.")))), "granted")
+    check("granted: a real answer that only mentions the words", permit(_row_calls(posted, (sql, read_q,
+          none_needed(body="Build it. No review needed for the docs.")))), "granted")
+    check("granted: a no-review-needed answer never takes a real permit back",
+          permit(_row_calls(posted, (sql, read_q, answer("accepted")), (sql, read_q, none_needed()))), "granted")
+    both = json.dumps([{"verdict": "accepted", "track": "ci-speed", "body": "No review needed"}, {"verdict": "accepted", "track": "ci-speed", "body": "Build it"}])
+    check("granted: one read holding both kinds of answer", permit(_row_calls(posted, (sql, read_q, both))), "granted")
     check("not granted: another desk's accept", permit(_row_calls(posted, (sql, read_q, answer("accepted", "seo")))), "posted")
     check("not granted: a verdict not read from the board",
           permit(_row_calls(posted, (sql, {"query": "select 1"}, answer("accepted")))), "posted")
@@ -466,6 +491,33 @@ def _selftest() -> int:
     check("outside git: allowed", decide(wf, rules, _fake_git(rc=128)), None)
     check("notebook path is read", decide({"tool_input": {"notebook_path": "/w/bbm-infrastructure/scripts/ci/a.ipynb"}},
                                           rules, _fake_git()) is not None, True)
+
+    # The hook itself: main() hands the edit, its folder and the built-in list to rules_source, and prints the answer.
+    import contextlib
+    import io
+    import rules_source
+    keep, seen = (rules_source.decide, globals()["decide"], sys.stdin), []
+
+    def spy(g, bundled, judge, near):
+        seen.append((g is gate, bundled == rules, near))
+        return judge(bundled)
+    path = "/w/bbm-infrastructure/.github/workflows/deploy-workers.yml"
+    try:
+        rules_source.decide = spy
+        globals()["decide"] = lambda payload, r: {"asked": payload["tool_input"], "same": r == rules}
+        buf = io.StringIO()
+        for key in ("file_path", "notebook_path"):
+            sys.stdin = io.StringIO(json.dumps({"tool_name": "Edit", "tool_input": {key: path}}))
+            with contextlib.redirect_stdout(buf):
+                check(f"hook: {key} answered", main(), 0)
+        quiet = io.StringIO()
+        sys.stdin = io.StringIO(json.dumps({"tool_name": "Read", "tool_input": {"file_path": path}}))
+        with contextlib.redirect_stdout(quiet):
+            check("hook: any other tool is let through unread", (main(), quiet.getvalue(), len(seen)), (0, "", 2))
+        check("hook: the answer is printed", json.loads(buf.getvalue().splitlines()[0]), {"asked": {"file_path": path}, "same": True})
+        check("hook: main's list is looked for from the edited file's folder", seen, [(True, True, os.path.dirname(path))] * 2)
+    finally:
+        rules_source.decide, globals()["decide"], sys.stdin = keep
 
     passed = sum(ok for _, ok in results)
     print(f"selftest: {passed}/{len(results)} checks passed")
