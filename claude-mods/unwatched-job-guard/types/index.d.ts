@@ -1,9 +1,7 @@
 /** One job this session started that must be watched until it finishes (LC-1975). */
 export type Job = {
-  /** Matches the watcher's `watching` keys: pr:o/r#N, dispatch:<wf>, run:o/r:<wf|id>; bash:<cmd> has no watcher. */
+  /** pr:o/r#N (the key its subscription uses), dispatch:<wf>, run:o/r:<wf|id> or bash:<cmd>. */
   key: string
-  /** The mod whose `watching` tool holds it, or undefined when no mod can (a shell start). */
-  holder?: 'pr-ci-watch' | 'dispatch-watch' | 'workflow-run-watch'
   /** What the session did, for the block message. */
   what: string
   startedAt: number
@@ -15,6 +13,6 @@ export type Job = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'unwatched-job-guard': { jobs: Job[] }
+    'unwatched-job-guard': { jobs: Job[]; subscribed: string[] }
   }
 }

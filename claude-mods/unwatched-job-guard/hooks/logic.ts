@@ -3,9 +3,13 @@
 //
 // Why: on 2026-10-31 child sessions ended turns with "the run will wake me" and nothing did. LC-1935 sat
 // ~3 h after its run finished; LC-1967 waited 3 h+ on a DB-test run and then on an armed PR the queue
-// never took. The watcher mods (dispatch-watch, workflow-run-watch, pr-ci-watch) cover the usual starts;
-// this guard is the net under them: any start no watcher holds blocks the turn's end, deterministically.
-// Top-level sessions (a person is there) are never blocked: they get a toast.
+// never took. A pull request is covered by its subscription (`subscribe_pr_activity`: GitHub's events wake the session
+// from the server). Nothing follows a workflow run or a bridge dispatch, so those need a check-in or their result read.
+// The three watcher mods this file used to ask were retired in bbm-work#3159: their timers stopped with the session.
+//
+// Who is blocked: a session with a parent. That includes a project thread (its coordinator is the parent): its reader is
+// away for hours and never sees a toast, so a refusal is the only thing that reaches anyone. A session a person opened
+// themselves is never blocked, only toasted.
 
 import type { Job } from '../types'
 
@@ -21,24 +25,24 @@ export function jobOf(e: Record<string, any>, now: number): Job | null {
     const q = String(e.query ?? '')
     if (!FN_RE.test(q) || !/net\.http_post/i.test(q) || /"action"\s*:\s*"status"/.test(q)) return null
     const m = q.match(/"workflow"\s*:\s*"([\w.-]+)"/)
-    return m ? { key: `dispatch:${m[1]}`.toLowerCase(), holder: 'dispatch-watch', what: `bridge dispatch of ${m[1]}`, startedAt: now } : null
+    return m ? { key: `dispatch:${m[1]}`.toLowerCase(), what: `bridge dispatch of ${m[1]}`, startedAt: now } : null
   }
   if (/^mcp__.*__actions_run_trigger$/.test(tool)) {
     const method = String(e.method ?? '')
     if (!e.owner || !e.repo) return null
     if (method === 'run_workflow' && String(e.workflow_id ?? '').trim()) {
       const wf = String(e.workflow_id).trim().replace(/^.*\//, '')
-      return { key: `run:${e.owner}/${e.repo}:${wf}`.toLowerCase(), holder: 'workflow-run-watch', what: `${e.owner}/${e.repo} ${wf} (started)`, startedAt: now }
+      return { key: `run:${e.owner}/${e.repo}:${wf}`.toLowerCase(), what: `${e.owner}/${e.repo} ${wf} (started)`, startedAt: now }
     }
     if ((method === 'rerun_workflow_run' || method === 'rerun_failed_jobs') && Number.isInteger(Number(e.run_id)) && Number(e.run_id) > 0) {
-      return { key: `run:${e.owner}/${e.repo}:${Number(e.run_id)}`.toLowerCase(), holder: 'workflow-run-watch', what: `${e.owner}/${e.repo} run ${e.run_id} (re-run)`, startedAt: now }
+      return { key: `run:${e.owner}/${e.repo}:${Number(e.run_id)}`.toLowerCase(), what: `${e.owner}/${e.repo} run ${e.run_id} (re-run)`, startedAt: now }
     }
     return null
   }
   if (/^mcp__.*__enable_pr_auto_merge$/.test(tool)) {
     const n = Number(e.pullNumber)
     if (!e.owner || !e.repo || !Number.isInteger(n)) return null
-    return { key: `pr:${e.owner}/${e.repo}#${n}`.toLowerCase(), holder: 'pr-ci-watch', what: `${e.owner}/${e.repo}#${n} armed for auto-merge`, startedAt: now }
+    return { key: `pr:${e.owner}/${e.repo}#${n}`.toLowerCase(), what: `${e.owner}/${e.repo}#${n} armed for auto-merge`, startedAt: now }
   }
   return null
 }
@@ -54,7 +58,23 @@ export function jobsOf(e: Record<string, any>, now: number): Job[] {
   for (const part of String(e.command ?? '').replace(/['"]/g, ' ').split(/&&|\|\||[;&|\n`]|\$\(|\)/)) {
     const p = part.trim().replace(/\s+/g, ' ')
     if (!p) continue
-    if (/\bgh workflow run\b|\bgh run rerun\b|\bgh pr merge\b.*--auto\b|actions\/workflows\/[^\s/]+\/dispatches/.test(p)) {
+    // The auto-merge of a project thread, which has no GitHub connector: `gh api -X PUT repos/O/R/pulls/N/ccr/auto_merge`.
+    const armed = /\bgh api\b.*(?:-X|--method)[ =]?PUT\b/i.test(p) && p.match(/\brepos\/([\w.-]+)\/([\w.-]+)\/pulls\/(\d+)\/(?:ccr\/)?auto_merge\b/)
+    if (armed) {
+      const pr = `${armed[1]}/${armed[2]}#${armed[3]}`
+      if (!out.some(j => j.key === `pr:${pr}`.toLowerCase())) out.push({ key: `pr:${pr}`.toLowerCase(), what: `${pr} armed for auto-merge`, startedAt: now })
+      continue
+    }
+    // `gh pr merge N --auto`: the same job, so the same key, when the command names both the PR and its repo. Without them
+    // it stays a shell start below, which only a check-in covers.
+    const merge = /\bgh pr merge\b.*--auto\b/.test(p) && p.match(/\bgh pr merge\b(?:.*\s)?(?:https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/)?(\d+)(?=\s|$)/)
+    const repo = merge && (merge[1] ? [merge[1], merge[2]] : p.match(/(?:-R|--repo)[ =]([\w.-]+)\/([\w.-]+)(?=\s|$)/)?.slice(1))
+    if (merge && repo) {
+      const pr = `${repo[0]}/${repo[1]}#${merge[3]}`
+      if (!out.some(j => j.key === `pr:${pr}`.toLowerCase())) out.push({ key: `pr:${pr}`.toLowerCase(), what: `${pr} armed for auto-merge`, startedAt: now })
+      continue
+    }
+    if (/\bgh workflow run\b|\bgh run rerun\b|\bgh pr merge\b.*--auto\b|actions\/workflows\/[^\s/]+\/dispatches|actions\/runs\/\d+\/rerun/.test(p)) {
       const cmd = p.slice(0, 120)
       if (!out.some(j => j.key === `bash:${cmd}`)) out.push({ key: `bash:${cmd}`, what: `shell start: \`${cmd}\``, startedAt: now })
     }
@@ -65,47 +85,25 @@ export function jobsOf(e: Record<string, any>, now: number): Job[] {
 /** Tools whose call counts as a check-in that will bring the session back. */
 export const CHECK_IN_RE = /^(mcp__.*__send_later|mcp__.*__create_trigger|ScheduleWakeup|Monitor|CronCreate)$/
 
-export type Held = { active: string[]; finished: string[] } | null
-
-/** A watcher's `watching` reply, or null when it is unreadable (mod not loaded, error, garbage). */
-export function parseWatching(out: any): Held {
-  if (!out || out.deny || out.isError) return null
-  const text = typeof out.result === 'string' ? out.result : typeof out.text === 'string' ? out.text : ''
-  try {
-    const v = JSON.parse(text)
-    if (Array.isArray(v?.active) && Array.isArray(v?.finished)) return { active: v.active.map(String), finished: v.finished.map(String) }
-  } catch { /* unreadable */ }
-  return null
+/** The PR key a successful `subscribe_pr_activity` / `unsubscribe_pr_activity` call names, or null. */
+export function subscriptionOf(e: Record<string, any>): { key: string; on: boolean } | null {
+  const m = String(e.tool ?? '').match(/^mcp__.*__(un)?subscribe_pr_activity$/)
+  const n = Number(e.pullNumber)
+  if (!m || !e.owner || !e.repo || !Number.isInteger(n) || n < 1) return null
+  return { key: `pr:${e.owner}/${e.repo}#${n}`.toLowerCase(), on: !m[1] }
 }
 
-export type Verdict = { finished: string[]; unwatched: { job: Job; why: string }[] }
-
-/** Splits open jobs into finished (drop them) and unwatched (block on them). Held jobs are neither. */
-export function judge(jobs: Job[], held: Record<string, Held>): Verdict {
-  const v: Verdict = { finished: [], unwatched: [] }
-  for (const j of jobs) {
-    if (j.checkIn) continue
-    if (!j.holder) { v.unwatched.push({ job: j, why: 'no watcher mod follows a shell start' }); continue }
-    const h = held[j.holder]
-    if (h === null || h === undefined) { v.unwatched.push({ job: j, why: `${j.holder} is not loaded or did not answer` }); continue }
-    if (h.active.includes(j.key)) continue
-    if (h.finished.includes(j.key)) { v.finished.push(j.key); continue }
-    v.unwatched.push({ job: j, why: `${j.holder} is not watching it` })
-  }
-  return v
+/** The jobs nothing will wake the session for: no check-in made after the start, and for a PR no subscription. */
+export function unwatched(jobs: Job[], subscribed: string[]): Job[] {
+  return jobs.filter(j => !j.checkIn && !subscribed.includes(j.key))
 }
 
-const REMEDY: Record<string, string> = {
-  'pr-ci-watch': 'call mcp__pr-ci-watch__watch_pr with armed: true',
-  'dispatch-watch': 'read its run now (dispatch-watch\'s status request) and stay on it until it finishes',
-  'workflow-run-watch': 'read the run now with actions_get / actions_list and stay on it until it finishes',
-}
-
-export function blockText(u: Verdict['unwatched']): string {
-  const lines = u.map(({ job, why }) => `- ${job.what}: ${why}. Fix: ${job.holder ? REMEDY[job.holder] : 'check its result now and stay on it until it finishes'}, ` +
-    'or schedule a check-in for when it should be done (send_later), or, if it already finished, call ' +
-    `mcp__unwatched-job-guard__release with job "${job.key}" and what you saw.`)
-  return `${OWN} No human is watching this session, and it is about to end its turn waiting on ${u.length} job(s) nothing will wake it ` +
+export function blockText(jobs: Job[]): string {
+  const lines = jobs.map(job => `- ${job.what}. Fix: ` + (job.key.startsWith('pr:')
+    ? 'call subscribe_pr_activity for it, so GitHub wakes this session'
+    : 'read its result now, or schedule a check-in for when it should be done (send_later)') +
+    `; if it already finished, call mcp__unwatched-job-guard__release with job "${job.key}" and what you saw.`)
+  return `${OWN} This session is about to end its turn waiting on ${jobs.length} job(s) nothing will wake it ` +
     `for (LC-1975: "the run will wake me" left sessions idle for hours on 2026-10-31):\n${lines.join('\n')}`
 }
 

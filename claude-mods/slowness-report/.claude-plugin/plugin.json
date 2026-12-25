@@ -1,6 +1,6 @@
 {
   "name": "slowness-report",
-  "version": "0.4.1798236647",
+  "version": "0.4.1798238380",
   "description": "Puts a clock on every PR a session opens (connector, or gh api followed by a subscribe) or arms for auto-merge; past a 30-minute budget it wakes the session once to measure where the time went, then records ONE dated occurrence comment (with the PR reference) on the GitHub issue that owns that cause (default: the change-to-live log, bbm-work #2893). Never creates an issue: recurrence is the comment count per stage. /slow does the same on the operator's demand.",
   "types": "./types/index.d.ts",
   "author": {

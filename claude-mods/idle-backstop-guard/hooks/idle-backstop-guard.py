@@ -27,7 +27,7 @@ thread is started by the project's coordinator and so has a parent too, but a pe
 
 WHAT LEFT (bbm-work#3159, 2026-12-25). Until 0.3.0 this mod also refused a turn end while a fleet child or a watcher item was
 open with no server-side check-in within 35 minutes (LC-2043). Its only sources were fleet-tracker, pr-ci-watch, dispatch-watch
-and workflow-run-watch, which are being retired: GitHub events wake the session on the server (`subscribe_pr_activity`),
+and workflow-run-watch, retired in bbm-work#3159: GitHub events wake the session on the server (`subscribe_pr_activity`),
 and project threads have no fleet children.
 
 MODE is data, owner-rule.json beside this file: off | shadow | enforce. In shadow a miss is a toast and a receipt line.

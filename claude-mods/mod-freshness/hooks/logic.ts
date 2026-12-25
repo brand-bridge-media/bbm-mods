@@ -58,7 +58,7 @@ export function wakeText(stale: readonly string[], v: Verdict): string {
     'Mods load once, when the container starts, so fixes merged since then are not active here. ' +
     'Tell the operator in chat, opening with the NEEDS YOU banner: start a fresh session to pick them up ' +
     '(carry open work over with the session-handoff skill). Until then, do the stale mod\'s job by hand ' +
-    'where it matters (for fleet-tracker: track every child session yourself, never a timed check-in).'
+    'where it matters.'
 }
 
 /** A NOT CHECKED line for the operator's toast, or undefined when everything was checked. */

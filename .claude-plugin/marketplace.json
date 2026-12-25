@@ -10,11 +10,6 @@
       "description": "Runs the fast CI checks (schema-drift, portal selftests, migration lints, workflow pins) before a git push leaves the session; refuses update-branch while checks fail or run; warns on repeat pushes within 10 minutes; labels the open PR with its risk tier after a push (labels only, nothing enforced)."
     },
     {
-      "name": "fleet-tracker",
-      "source": "./claude-mods/fleet-tracker",
-      "description": "Live dashboard of cloud sessions an orchestrator spins up, with wake-ups on blocked/failed/review/done."
-    },
-    {
       "name": "session-close",
       "source": "./claude-mods/session-close",
       "description": "Lists the close-out obligations a session left unmet (knowledge INGEST, a comment on each GitHub issue it worked on) on /close-out or a wrap-up turn."
@@ -85,29 +80,14 @@
       "description": "Refuses edits to .claude/skills/ byte copies; skills change in brand-bridge-media/claude-skills, and the mirror brings them here."
     },
     {
-      "name": "dispatch-watch",
-      "source": "./claude-mods/dispatch-watch",
-      "description": "After a session dispatches a workflow through the github-dispatch bridge, checks the run every minute and wakes the session when it finishes, fails to start, or runs long; flags a finish under 2 minutes as the did-nothing shape."
-    },
-    {
-      "name": "pr-ci-watch",
-      "source": "./claude-mods/pr-ci-watch",
-      "description": "After a git push or create_pull_request, checks the branch's PR every 2 minutes and wakes the session once its CI has finished, so a session never depends on GitHub's PR events alone; after auto-merge is armed it watches until the merge and wakes if green but not merged within 30 minutes, naming why."
-    },
-    {
       "name": "refresh-order-guard",
       "source": "./claude-mods/refresh-order-guard",
       "description": "Denies a session hand-writing a refresh ORDER job (keyword_plan, pick_options, pick_ready, link_check, draft_*) to done or writing an output onto it; the answer comes only from the owning program on its order (LC-2683, LC-2682). Asks when a board message carries a heading list for a run. Shadow (notes only) through 2026-12-04, then enforces."
     },
     {
-      "name": "workflow-run-watch",
-      "source": "./claude-mods/workflow-run-watch",
-      "description": "After a GitHub MCP actions_run_trigger start or re-run, polls the run every minute and wakes the session when it finishes (flagging a finish under 2 minutes), never registers, or runs long."
-    },
-    {
       "name": "unwatched-job-guard",
       "source": "./claude-mods/unwatched-job-guard",
-      "description": "In a session another session created, refuses to end a turn while a job it started is unfinished and no watcher mod or check-in holds it."
+      "description": "In a session another session created (a project thread included), refuses to end a turn while a job it started (workflow run, bridge dispatch, auto-merge) is unfinished and nothing will wake the session for it: no check-in, and for a pull request no subscription. A session a person opened gets a toast only."
     },
     {
       "name": "idle-backstop-guard",
@@ -133,11 +113,6 @@
       "name": "where-we-stand",
       "source": "./claude-mods/where-we-stand",
       "description": "When a session starts diagnosing a recurring problem or is about to state a ticket's or article's status, looks the topic up read-only (knowledge, the GitHub issue's newest comment, pull requests, production) and injects one card: know / state / verified | not verified | conflict. Once per topic, three per session."
-    },
-    {
-      "name": "child-model-guard",
-      "source": "./claude-mods/child-model-guard",
-      "description": "A create_session call must name its model: denies a missing or empty model, asks before a top-tier (opus/fable) child unless the brief names a design judgment."
     },
     {
       "name": "slowness-report",

@@ -185,7 +185,7 @@ export const register: Register = on => {
     return started
   }).catch(($, e, next) => next(e))
 
-  // e carries the tool's arguments flat (same as pr-ci-watch's watch_pr handler reads e.owner / e.pullNumber).
+  // e carries the tool's arguments flat (e.owner, e.pullNumber).
   on('tool.call', { tool: 'mcp__slowness-report__report' }, async ($, e: any) => {
     const fromOperator = await read($, operatorAsked)
     const r = readReport(e as Record<string, unknown>, fromOperator ? 'operator' : 'session')

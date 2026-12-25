@@ -2,13 +2,14 @@ import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
 import type { Job } from '../types'
-import { blockText, CHECK_IN_RE, judge, jobsOf, MAX_BLOCKS, OWN, parseWatching, signalOf } from './logic'
-import type { Held, Signal } from './logic'
+import { blockText, CHECK_IN_RE, jobsOf, MAX_BLOCKS, OWN, signalOf, subscriptionOf, unwatched } from './logic'
+import type { Signal } from './logic'
 
-// Why (LC-1975): see ./logic.ts. Decisions live there; this file records starts and asks the watchers.
+// Why (LC-1975): see ./logic.ts. Decisions live there; this file records starts, check-ins and subscriptions.
 
 const jobs = atom({ plugin: 'unwatched-job-guard', key: 'jobs' } as const, [] as Job[])
-const HOLDERS = ['pr-ci-watch', 'dispatch-watch', 'workflow-run-watch'] as const
+// PRs this session is subscribed to; GitHub's events wake it for them.
+const subscribed = atom({ plugin: 'unwatched-job-guard', key: 'subscribed' } as const, [] as string[])
 
 function toast($: any, text: string) {
   try { $.ui.toast(text.slice(0, 200)) } catch { /* a toast never changes a verdict */ }
@@ -36,7 +37,7 @@ export const register: Register = on => {
     return { result: had ? `${OWN} released ${key}.` : `${OWN} no open job ${key}; open jobs are listed in the block message.` }
   }).catch(() => ({ result: `${OWN} could not release the job.` }))
 
-  // Record every start that succeeded; a check-in holds every job open at that moment.
+  // Record every start that succeeded; a check-in holds every job open at that moment, a subscription its own PR.
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError) return ran
@@ -44,6 +45,11 @@ export const register: Register = on => {
     const tool = String((e as any).tool ?? '')
     if (CHECK_IN_RE.test(tool)) {
       await update($, jobs, l => l.map(j => ({ ...j, checkIn: true })))
+      return ran
+    }
+    const sub = subscriptionOf(e as any)
+    if (sub) {
+      await update($, subscribed, l => [...l.filter(k => k !== sub.key), ...(sub.on ? [sub.key] : [])].slice(-50))
       return ran
     }
     const started = jobsOf(e as any, now)
@@ -56,17 +62,9 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('classic.Stop', async ($, e, next) => {
-    const open = (await read($, jobs)).filter(j => !j.checkIn)
-    if (open.length === 0) return next(e)
-    const held: Record<string, Held> = {}
-    for (const h of HOLDERS) {
-      if (!open.some(j => j.holder === h)) continue
-      try { held[h] = parseWatching(await $.tool.call({ tool: `mcp__${h}__watching` } as any)) } catch { held[h] = null }
-    }
-    const v = judge(open, held)
-    if (v.finished.length) await update($, jobs, l => l.filter(j => !v.finished.includes(j.key)))
-    const due = v.unwatched.filter(u => (u.job.blocks ?? 0) < MAX_BLOCKS)
-    if (v.unwatched.length === 0) return next(e)
+    const waiting = unwatched(await read($, jobs), await read($, subscribed))
+    if (waiting.length === 0) return next(e)
+    const names = waiting.map(j => j.what).join('; ')
 
     if (!cached) {
       let sig: Signal
@@ -74,20 +72,21 @@ export const register: Register = on => {
       if (sig.kind !== 'unreadable') cached = sig
       else {
         try { $.ui.log(`unwatched-job-guard: did not block, session signal unreadable (${sig.reason})`, { to: 'debug' }) } catch { /* best effort */ }
-        toast($, `${OWN} ${v.unwatched.length} job(s) unwatched: ${v.unwatched.map(u => u.job.what).join('; ')}`)
+        toast($, `${OWN} ${waiting.length} job(s) unwatched: ${names}`)
         return next(e)
       }
     }
     if (cached.kind !== 'child') {
-      // A person is here: say it, never block.
-      toast($, `${OWN} ${v.unwatched.length} job(s) nothing will wake you for: ${v.unwatched.map(u => u.job.what).join('; ')}`)
+      // A person opened this session and is here: say it, never block.
+      toast($, `${OWN} ${waiting.length} job(s) nothing will wake you for: ${names}`)
       return next(e)
     }
+    const due = waiting.filter(j => (j.blocks ?? 0) < MAX_BLOCKS)
     if (due.length === 0) {
-      toast($, `${OWN} letting the turn end with ${v.unwatched.length} unwatched job(s) after ${MAX_BLOCKS} refusals each.`)
+      toast($, `${OWN} letting the turn end with ${waiting.length} unwatched job(s) after ${MAX_BLOCKS} refusals each.`)
       return next(e)
     }
-    const keys = due.map(u => u.job.key)
+    const keys = due.map(j => j.key)
     await update($, jobs, l => l.map(j => (keys.includes(j.key) ? { ...j, blocks: (j.blocks ?? 0) + 1 } : j)))
     const text = blockText(due)
     toast($, text)

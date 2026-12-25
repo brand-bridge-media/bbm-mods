@@ -72,7 +72,7 @@ export const register: Register = on => {
   // Fail open: a bug here must never stop a tool call (the spine refuses a hand-written answer anyway).
   }).catch(($, e, next) => next(e))
 
-  // Ask: the engine's own permission prompt carries it (an unanswered ask refuses), as in child-model-guard.
+  // Ask: the engine's own permission prompt carries it (an unanswered ask refuses).
   on('classic.PreToolUse', { tool: /^(mcp__Supabase\w*__execute_sql|Bash)$/ }, async ($, e, next) => {
     const out = askOut(await verdictFor($, e), inShadow(await nowMs($)))
     if (!out) return next(e)

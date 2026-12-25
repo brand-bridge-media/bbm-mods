@@ -1,6 +1,6 @@
 {
   "name": "idle-backstop-guard",
-  "version": "0.4.1798237511",
+  "version": "0.4.1798238380",
   "description": "Refuses to end a turn that leaves an open pull request nobody is named for: the reply must carry `Next owner: <who, and when>`, a `NEEDS YOU:` line, or the operator's written abandon (LC-2167). Works in project threads too (bbm-work#3159). Reads the live state on GitHub before it refuses. Fails open; child sessions get a toast only.",
   "types": "./types/index.d.ts",
   "author": {
