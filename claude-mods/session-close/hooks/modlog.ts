@@ -8,11 +8,11 @@ import type { Ledger } from '../types'
 const MOD_TAG = /^\s*\[mod:([a-z][a-z0-9-]*)\]\s*([^\n"\\]{0,160})/
 const MOD_ACTIONS_MAX = 30
 export const OWN_MOD = 'session-close'
-// Tools that are themselves a mod's surface: only their result / text is the mod speaking. Every
+// Tools that are themselves a mod's surface and change something: only their result / text is the mod speaking. Every
 // other tool (Read, Bash, any MCP file or search tool) carries other people's text, so only the
 // `deny` and `context` a mod attaches to its call are trusted there. Allow-list, not deny-list:
 // a new content tool must not become a place where quoted `[mod:` text counts.
-export const MOD_TOOLS = /^mcp__fleet-tracker__/
+export const MOD_TOOLS = /^mcp__(?:unwatched-job-guard|price-freshness)__/
 
 // "name: reason" lines for each string that begins with a mod tag, never this mod's own nudges.
 export function modActionsIn(texts: readonly unknown[]): string[] {

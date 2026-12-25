@@ -24,7 +24,7 @@ test('the wrap-up nudge is prefixed [mod:session-close] and toasts the unmet cou
       : { result: 'ok', text: 'ok' }) as any)
   on('ui.status', (() => ({ value: undefined })) as any)
   on('turn.complete', ((_$: any, e: any) => ({ text: e.answer })) as any)
-  await $.tool.call({ tool: 'mcp__srv__transitionJiraIssue', issueIdOrKey: 'LC-1711' } as any)
+  await $.tool.call({ tool: 'Bash', command: 'git checkout -b work1711-callouts' } as any)
   await $.tool.call({ tool: 'mcp__x__guarded' } as any)
   await $.turn.complete({ answer: 'All done and merged.', durationMs: 5, isAborted: false, turnId: 't1', reason: 'answer' } as any)
   const nudge = toasts.find(t => t.includes('close-out item(s) unmet'))
@@ -38,13 +38,13 @@ test('a [mod:<name>] deny and a [mod:<name>] result are both listed by /close-ou
   on('tool.call', (_$: any, e: any) =>
     (e.tool === 'Bash'
       ? { deny: '[mod:refresh-run-guard] publish-shaped call. Publishing is a human click.' }
-      : { result: 'ok', text: '[mod:fleet-tracker] Tracking session_x as LC-1.' }) as any)
+      : { result: 'ok', text: '[mod:unwatched-job-guard] released run 7' }) as any)
   await $.tool.call({ tool: 'Bash', command: 'curl publish' } as any)
-  await $.tool.call({ tool: 'mcp__fleet-tracker__track', session_id: 'session_x' } as any)
+  await $.tool.call({ tool: 'mcp__unwatched-job-guard__release', id: '7' } as any)
   const out = await closeOut($)
   expect(out).toContain('Mod actions this session:')
   expect(out).toContain('refresh-run-guard: publish-shaped call. Publishing is a human click.')
-  expect(out).toContain('fleet-tracker: Tracking session_x as LC-1.')
+  expect(out).toContain('unwatched-job-guard: released run 7')
 })
 
 test('nothing from a mod is reported as "none seen", and its own tag is not counted', async ($, on) => {
@@ -106,15 +106,15 @@ test('two different reasons from the same mod stay two entries', async ($, on) =
 
 test('only a mod tool speaks through its result; any other tool counts by deny / context alone', async ($, on) => {
   mock.store(on)
-  on('tool.call', (_$: any, e: any) => (e.tool === 'mcp__fleet-tracker__track'
-    ? { result: '[mod:fleet-tracker] Tracking s as LC-1.' }
+  on('tool.call', (_$: any, e: any) => (e.tool === 'mcp__price-freshness__request'
+    ? { result: '[mod:price-freshness] request filed' }
     : e.tool === 'mcp__any__search'
       ? { result: '[mod:a-file] first line of a search hit', context: ['[mod:run-state] attached by a mod'] }
       : { result: 'ok' }) as any)
-  await $.tool.call({ tool: 'mcp__fleet-tracker__track' } as any)
+  await $.tool.call({ tool: 'mcp__price-freshness__request' } as any)
   await $.tool.call({ tool: 'mcp__any__search' } as any)
   const out = await closeOut($)
-  expect(out).toContain('fleet-tracker: Tracking s as LC-1.')
+  expect(out).toContain('price-freshness: request filed')
   expect(out).toContain('run-state: attached by a mod')
   expect(out).not.toContain('a-file')
 })

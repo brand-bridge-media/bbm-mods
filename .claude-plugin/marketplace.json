@@ -27,7 +27,7 @@
     {
       "name": "session-close",
       "source": "./claude-mods/session-close",
-      "description": "Lists the close-out obligations a session left unmet (INGEST, Jira comment, run state, scheduled checkpoints, Pass verdicts) on /close-out or a wrap-up turn."
+      "description": "Lists the close-out obligations a session left unmet (knowledge INGEST, a comment on each GitHub issue it worked on) on /close-out or a wrap-up turn."
     },
     {
       "name": "refresh-run-guard",
