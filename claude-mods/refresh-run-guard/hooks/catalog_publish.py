@@ -24,7 +24,9 @@ receipt is PASS. NOT CHECKED never counts as a pass.
             the name); discount-available on is judged by the article audit's own
             brand_discount_rule.findings() (LC-2129, LC-2370): discount-message always, the
             discount code only when the message tells the reader to use one
-            (article-technical-audit §4b, the REQ / COND rows a publish can break).
+            (article-technical-audit §4b, the REQ / COND rows a publish can break);
+            return-policy, shipping-delivery, warranty and swatches, when set, fit the product
+            card's two-line box (_shared/brand_card_facts.py from the clone, bbm-work#3150).
   Both      the Webflow read is under 60 minutes old and the item is not archived.
 
 WHAT IT CANNOT SEE. A hook has no Webflow or Supabase credential (LC-1017, by decision), so it
@@ -37,6 +39,7 @@ Pure: reads stdin, writes stdout, no network, no writes. Self-test: python3 cata
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import os
 import sys
@@ -55,6 +58,10 @@ CLOCK_SKEW_MS = 5 * 60 * 1000             # a verified-at in the future beyond t
 MAX_ITEMS = 100                           # Webflow's own per-call publish limit
 READINESS_REL = os.path.join("webflow", "bulk-operations", "_shared")
 DISCOUNT_RULE_REL = os.path.join("webflow", "bulk-operations", "article-audit")
+
+# The Brands fields the product card prints in a fixed box. Listed here only to decide whether the
+# shared rule is needed at all; the selftest pins it to brand_card_facts.FIELDS.
+CARD_FACTS = ("return-policy", "shipping-delivery", "warranty", "swatches")
 
 PASS, BLOCK, NOT_CHECKED = "PASS", "BLOCK", "NOT CHECKED"
 
@@ -131,6 +138,21 @@ def find_discount_rule(roots: list[str]):
                   "was found (looked in: " + ", ".join(roots) + ")")
 
 
+def find_card_facts(roots: list[str]):
+    """brand_card_facts (bbm-work#3150) from the first clone that has it, or (None, why). Loaded by its
+    path (stdlib only, so nothing else is needed); a file that will not load ends the run with no
+    verdict, which register.ts refuses."""
+    for root in roots:
+        path = os.path.join(root, READINESS_REL, "brand_card_facts.py")
+        if os.path.isfile(path):
+            spec = importlib.util.spec_from_file_location("brand_card_facts", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod, ""
+    return None, ("no bbm-infrastructure clone with webflow/bulk-operations/_shared/brand_card_facts.py "
+                  "was found (looked in: " + ", ".join(roots) + ")")
+
+
 def default_roots() -> list[str]:
     out: list[str] = []
     for r in (os.environ.get("CLAUDE_PROJECT_DIR", ""), os.getcwd()):
@@ -150,9 +172,10 @@ def default_roots() -> list[str]:
     return out
 
 
-def brand_gaps(fd: dict, dr=None) -> list[str]:
+def brand_gaps(fd: dict, dr=None, cf=None) -> list[str]:
     """Field gaps a Brands publish can break. `dr` is brand_discount_rule; the caller loads it
-    only when discount-available is on, and refuses as NOT CHECKED when it cannot."""
+    only when discount-available is on, and `cf` is brand_card_facts, loaded only when a card fact
+    is set. The caller refuses as NOT CHECKED when it cannot load one it needs."""
     gaps: list[str] = []
     name = fd.get("name")
     for f in ("name", "brand-url"):
@@ -177,6 +200,8 @@ def brand_gaps(fd: dict, dr=None) -> list[str]:
         # must never be "fixed" by typing a made-up code into `discount` (LC-2370).
         for _rule, slug, problem, _fix in dr.findings(fd.get("discount-message"), fd.get("discount"), _blank):
             gaps.append(f"{slug}: {problem}")
+    if cf is not None:
+        gaps += [f"{slug} {why}; shorten the label, keep the cost" for slug, why in cf.problems(fd)]
     return gaps
 
 
@@ -279,7 +304,13 @@ def decide(payload: dict, roots: Optional[list[str]] = None) -> dict:
                 if dr is None:
                     receipts.append(_receipt(coll, iid, NOT_CHECKED, dr_why))
                     continue
-            g = brand_gaps(fd, dr)
+            cf = None
+            if not all(_blank(fd.get(f)) for f in CARD_FACTS):
+                cf, cf_why = find_card_facts(roots if roots is not None else default_roots())
+                if cf is None:
+                    receipts.append(_receipt(coll, iid, NOT_CHECKED, cf_why))
+                    continue
+            g = brand_gaps(fd, dr, cf)
             receipts.append(_receipt(coll, iid, BLOCK, "; ".join(g)) if g
                             else _receipt(coll, iid, PASS, "required fields present; alt text is not the bare name"))
             continue
@@ -529,6 +560,21 @@ def _selftest() -> int:  # noqa: C901 — a flat list of small assertions
        f"discount on with no clone is NOT CHECKED: {r}")
     dr, why = find_discount_rule(["/nonexistent-root"] + roots)
     ck(dr is not None and why == "" and hasattr(dr, "findings"), f"the rule is found past a root without it ({why})")
+
+    # bbm-work#3150: a card fact must fit the product card's fixed box. Judged by the clone's rule.
+    cf, why = find_card_facts(["/nonexistent-root"] + roots)
+    ck(cf is not None and why == "" and tuple(cf.FIELDS) == CARD_FACTS, f"the fit rule is found and names the same four fields ({why})")
+    for f in CARD_FACTS:
+        r = run([B], seenB(bfd(**{f: "30 days (10% fee)"})))
+        ck(r["allow"] is True and r["receipts"][0]["verdict"] == PASS, f"a short {f} passes: {r}")
+        r = run([B], seenB(bfd(**{f: "100-day returns, minus a 15% restocking fee and delivery and pickup charges"})))
+        ck(r["allow"] is False and r["receipts"][0]["verdict"] == BLOCK and f"{f} needs" in r["receipts"][0]["reason"],
+           f"an over-long {f} blocks by name: {r}")
+        r = run([B], seenB(bfd(**{f: "Yes"})), roots_=["/nonexistent-root"])
+        ck(r["allow"] is False and r["receipts"][0]["verdict"] == NOT_CHECKED and "brand_card_facts" in r["receipts"][0]["reason"],
+           f"{f} set with no clone is NOT CHECKED: {r}")
+    r = run([B], seenB(bfd(**{f: " " for f in CARD_FACTS})), roots_=["/nonexistent-root"])
+    ck(r["allow"] is True, "blank facts need no clone")
 
     # One bad item spoils the batch; the good one still gets its own PASS receipt.
     r = run([B, {"collection": BRANDS, "id": "b2"}], {**seenB(bfd()), "b2": {"collection": BRANDS, "fieldData": bfd(name=""), "readAt": NOW}})
