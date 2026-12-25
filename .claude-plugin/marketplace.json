@@ -127,7 +127,7 @@
     {
       "name": "idle-backstop-guard",
       "source": "./claude-mods/idle-backstop-guard",
-      "description": "Refuses to end a turn while the session has open fleet children or watcher items and no server-side check-in (send_later / create_trigger) fires within 35 minutes: the in-process timers that watch them stop while the session idles (LC-2043). Fails open; child sessions get a toast only."
+      "description": "Refuses to end a turn that leaves an open pull request nobody is named for: the reply must carry `Next owner: <who, and when>`, a `NEEDS YOU:` line, or the operator's written abandon (LC-2167). Works in project threads too (bbm-work#3159). Reads the live state on GitHub before it refuses. Fails open; child sessions get a toast only."
     },
     {
       "name": "supabase-guard",
