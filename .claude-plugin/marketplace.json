@@ -77,7 +77,7 @@
     {
       "name": "session-title-nudge",
       "source": "./claude-mods/session-title-nudge",
-      "description": "Puts the session-naming convention (`<TICKET> — <summary>`) in front of the model at session start, and a rename reminder when createJiraIssue mints a key."
+      "description": "Puts the session-naming convention (`<KEY> — <summary>`) in front of the model at session start, and a rename reminder when a bbm-work, bbm-health-issues or bbm issue is created. Silent in project threads, which have their own titles."
     },
     {
       "name": "oversized-file-nudge",

@@ -11,8 +11,8 @@ QUIET WHEN IT CAN BE. Tests, generated files, vendored code and migrations are o
 globs as the CI check, read from the repo's config when it has one). An Edit that visibly removes
 more lines than it adds says nothing: shrinking is what we want.
 
-WHICH TICKET. Files with a known split ticket name it (SPLIT_TICKETS). Any other file is told to
-open a split ticket before it grows.
+WHICH TICKET. The note asks for a split issue in bbm-work before the file grows. The one file that
+had its own ticket (heading_research.py, LC-1982) was split and is under the limit since.
 
 Self-test: python3 oversized-file-nudge.py --selftest
 """
@@ -33,13 +33,12 @@ EXCLUDE = (
     "**/node_modules/**", "**/third_party/**", "supabase/migrations/**", "baselines/**", "**/baselines/**",
 )
 CONFIG_REL = os.path.join("scripts", "ci", "file_size_ratchet.json")
-# basename -> the ticket that tracks splitting it. Everything else gets "open a split ticket".
-SPLIT_TICKETS = {"heading_research.py": "LC-1982"}
 TOOLS = {"Write", "Edit", "MultiEdit"}
 
 NOTE = ("[mod:oversized-file-nudge] {rel} is already {n} lines (limit {limit}). Strangler rule "
         "(CLAUDE.md section 3): extract the job you are touching into its own module instead of "
-        "adding to this file. {ticket} The file-size-ratchet check in CI blocks a PR that grows it "
+        "adding to this file. If the split is more than this change can carry, open a bbm-work issue "
+        "for it (label track:quality-delivery) before adding more here. The file-size-ratchet check in CI blocks a PR that grows it "
         "(a line `size-exception: LC-<n>` in the PR body is the logged escape hatch). Advisory only.")
 
 
@@ -141,12 +140,7 @@ def evaluate(tool_name: str, tool_input: dict) -> str | None:
         delta = _added_minus_removed(tool_name, tool_input)
         if delta is not None and delta < 0:
             return None
-    ticket = SPLIT_TICKETS.get(os.path.basename(path))
-    ticket_text = ("%s tracks splitting this file: extend that work instead of growing it." % ticket
-                   if ticket else
-                   "No split ticket is known for it: open one (Technical Infrastructure, Refs LC-1983) "
-                   "before adding more here.")
-    return NOTE.format(rel=rel, n=current, limit=limit, ticket=ticket_text)
+    return NOTE.format(rel=rel, n=current, limit=limit)
 
 
 def _selftest() -> int:
@@ -173,7 +167,6 @@ def _selftest() -> int:
 
         big = put("lib/big.py", LIMIT + 5)
         small = put("lib/small.py", LIMIT)
-        hr = put("webflow/bulk-operations/heading-research/heading_research.py", LIMIT + 5)
         test_big = put("lib/tests/test_big.py", LIMIT + 5)
         vend = put("scripts/ci/vendor/v.py", LIMIT + 5)
         md = put("lib/notes.md", LIMIT + 5)
@@ -182,9 +175,8 @@ def _selftest() -> int:
         g = evaluate("Edit", {"file_path": big, "old_string": "a", "new_string": "a\nb"})
         ck(g is not None and "[mod:oversized-file-nudge]" in g, "a growing edit to an over-limit file is nudged, with the prefix")
         ck(g is not None and "%d lines" % (LIMIT + 5) in g and "strangler" in g.lower(), "the note gives the size and the rule")
-        ck(g is not None and "open one" in g and "LC-1982" not in g, "an unknown file is told to open a split ticket")
-        g = evaluate("Edit", {"file_path": hr, "old_string": "a", "new_string": "a\nb"})
-        ck(g is not None and "LC-1982" in g, "heading_research.py names LC-1982")
+        ck(g is not None and "bbm-work issue" in g and "track:quality-delivery" in g and "Jira" not in g,
+           "#3159: the note asks for a split issue where issues live now")
         ck(evaluate("Edit", {"file_path": big, "old_string": "a\nb\nc", "new_string": "a"}) is None, "a shrinking edit is silent")
         ck(evaluate("Edit", {"file_path": big, "old_string": "a", "new_string": "b"}) is not None, "a same-size edit is nudged")
         ck(evaluate("Edit", {"file_path": big}) is not None, "an edit with no strings is nudged (size unknown)")

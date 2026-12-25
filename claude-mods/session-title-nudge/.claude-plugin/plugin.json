@@ -1,7 +1,7 @@
 {
   "name": "session-title-nudge",
-  "version": "0.2.1797878062",
-  "description": "Puts the session-naming convention (`<TICKET> \u2014 <summary>`) in front of the model at session start, and a rename reminder when createJiraIssue mints a key.",
+  "version": "0.2.1798234311",
+  "description": "Puts the session-naming convention (`<KEY> \u2014 <summary>`) in front of the model at session start, and a rename reminder when a bbm-work, bbm-health-issues or bbm issue is created. Silent in project threads, which have their own titles.",
   "author": {
     "name": "Brand Bridge Media"
   }

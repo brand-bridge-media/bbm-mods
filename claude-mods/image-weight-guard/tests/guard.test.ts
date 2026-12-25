@@ -58,6 +58,14 @@ test('the asset upload tool, on any server name, reaches the check', async ($: a
   expect(w.runs.length).toBe(1)
 })
 
+test('the newer asset tool reaches the check too (bbm-work #3159)', async ($: any, on: any) => {
+  const w = world(on, { stdout: DENY })
+  const r: any = await $.tool.call({ tool: 'mcp__Webflow__data_assets_tool', actions: [{ label: 'l', import_image_from_url: { site_id: 's', page_id: 'p', url: 'https://x/a.jpg' } }] })
+  expect(String(r.deny ?? r.text)).toContain('[mod:image-weight-guard]')
+  expect(w.reached.length).toBe(0)
+  expect(w.runs.length).toBe(1)
+})
+
 test('an ask verdict is toasted and carries the callout', async ($: any, on: any) => {
   const ASK = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: '[mod:image-weight-guard] NOT CHECKED: test' } })
   const w = world(on, { stdout: ASK })

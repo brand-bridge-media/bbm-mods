@@ -5,7 +5,7 @@ import { blockReason, contextOf, decisionOf, parseOut, resultText, runArgs, toas
 
 // Why (LC-1883): on 2026-10-21 Ahrefs flagged a 3 MB JPEG hero that a session set straight from the
 // generator. An oversized image is caught BEFORE it is loaded into Webflow: CMS item writes and the
-// asset upload tool are checked by HEAD (fallback ranged GET) for size and type. Logic and tests:
+// asset upload tools are checked by HEAD (fallback ranged GET) for size and type. Logic and tests:
 // ./image-weight-guard.py (selftest, stubbed probes, no network).
 // --- $ helpers. They live in this file because the plugin validator follows $ only into functions
 // declared in the hook's own file (claude-code 2.1.292); ./py.ts stays pure.
@@ -37,7 +37,7 @@ function blockOf($: any, v: HookOut | undefined): string | undefined {
 }
 
 export const register: Register = on => {
-  on('classic.PreToolUse', { tool: /^mcp__.*__(data_cms_tool|asset_tool)$/ }, async ($, e, next) =>
+  on('classic.PreToolUse', { tool: /^mcp__.*__(data_cms_tool|asset_tool|data_assets_tool)$/ }, async ($, e, next) =>
     preToolUse($, await runCheck($, 'image-weight-guard.py', toolPayload(e as any))) ?? next(e),
   // Fail open: a bug in the mod must never stop a tool call or a turn (runCheck already fails open).
   ).catch(($, e, next) => next(e))

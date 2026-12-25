@@ -17,11 +17,17 @@ put the rule in front of the model at the two moments it matters: the start, and
 the moment the ticket key first exists. Operator preference: an untracked session is named <desk>-TBD,
 renamed once the ticket exists.
 
+NOT IN A PROJECT THREAD (bbm-work #3159). A thread of a claude.ai project has its own title, which
+the project's own rules set and people find it by, so both reminders stay silent there. The
+harness marks such a session with CLAUDE_CODE_ENTRYPOINT=remote_projects; any other value, or
+none, keeps the reminders.
+
 Self-test: python3 session-title-nudge.py --selftest
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 
@@ -31,6 +37,9 @@ _REPOS = "|".join(re.escape(r) for r in sorted(KEYS, key=len, reverse=True))
 ISSUE_URL = re.compile(r'github\.com/brand-bridge-media/(' + _REPOS + r')/issues/(\d+)')
 ISSUE_POST = re.compile(r'\bgh\s+api\b[^\n|;&]*repos/brand-bridge-media/(' + _REPOS + r')/issues(?=[\s\'"]|$)')
 GITHUB_MCP = re.compile(r'^mcp__(github|GitHub\w*)__issue_write$', re.I)
+
+
+PROJECT_ENTRYPOINT = "remote_projects"
 
 
 def _created_repo(tool: str, tool_input: dict) -> str | None:
@@ -52,7 +61,9 @@ START = ("[mod:session-title-nudge] Name this session by its issue: `<KEY> — <
          "Untracked: `<track desk>-TBD — …`, renamed once the issue exists. No project: `NOTRACK — …`.")
 
 
-def evaluate(payload: dict) -> tuple[str, str] | None:
+def evaluate(payload: dict, entrypoint: str = "") -> tuple[str, str] | None:
+    if entrypoint == PROJECT_ENTRYPOINT:
+        return None
     event = payload.get("hook_event_name") or ""
     if event == "SessionStart":
         return "SessionStart", START
@@ -122,10 +133,16 @@ def _selftest() -> int:
     ck(post(H, mk, {"o": object()}) is None, "unserialisable response tolerated")
     ck(post(H, "not a dict", {"html_url": url}) is None, "non-dict input tolerated")
 
-    import os
+    ck(evaluate({"hook_event_name": "SessionStart"}, "remote_projects") is None, "#3159: silent at the start of a project thread")
+    ck(evaluate({"hook_event_name": "PostToolUse", "tool_name": H, "tool_input": mk, "tool_response": {"html_url": url}},
+                "remote_projects") is None, "#3159: no rename reminder in a project thread")
+    ck(evaluate({"hook_event_name": "SessionStart"}, "remote") is not None, "#3159: any other session still gets it")
+
     import subprocess
-    run = lambda s: subprocess.run([sys.executable, os.path.abspath(__file__)], input=s,  # noqa: E731
-                                   capture_output=True, text=True)
+    run = lambda s, ep="cli": subprocess.run([sys.executable, os.path.abspath(__file__)], input=s,  # noqa: E731
+                                             capture_output=True, text=True, env={**os.environ, "CLAUDE_CODE_ENTRYPOINT": ep})
+    p = run(json.dumps({"hook_event_name": "SessionStart"}), "remote_projects")
+    ck(p.returncode == 0 and p.stdout == "", "#3159: main() reads the entrypoint and stays silent in a project thread")
     p = run(json.dumps({"hook_event_name": "SessionStart"}))
     out = json.loads(p.stdout)["hookSpecificOutput"]
     ck(p.returncode == 0 and out["hookEventName"] == "SessionStart" and "<KEY>" in out["additionalContext"],
@@ -143,7 +160,7 @@ def main() -> int:
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
-        r = evaluate(payload if isinstance(payload, dict) else {})
+        r = evaluate(payload if isinstance(payload, dict) else {}, os.environ.get("CLAUDE_CODE_ENTRYPOINT", ""))
     except Exception as e:  # noqa: BLE001
         sys.stderr.write(f"session-title-nudge: could not evaluate ({e}).\n")
         return 1

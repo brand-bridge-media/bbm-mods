@@ -15,12 +15,16 @@ WHAT. Reads every image a Webflow write is about to load and probes its headers:
     (image, photo, thumbnail, hero, logo, icon, avatar, banner, cover), and <img src> in
     HTML strings (rich text).
   * asset_tool     upload_image_by_url - the action's `url`.
+  * data_assets_tool  import_image_from_url - the action's `url`; create_asset - the call that
+    opens a file upload names only a file, so the file name's extension is judged and the size
+    is unknown.
 
 Per image: HEAD, falling back to a ranged GET (Range: bytes=0-0, size from Content-Range).
 
   BLOCK  Content-Length > 400 KB, or content-type not image/webp, image/avif, image/svg+xml.
   ASK    size or type cannot be determined (probe failed, no Content-Length, no Content-Type,
-         non-http(s) or relative URL, over the 40-image cap, probe out of time). Never a
+         non-http(s) or relative URL, over the 40-image cap, probe out of time, a file upload
+         of a .webp/.avif/.svg, whose size the call does not carry). Never a
          silent pass: NOT CHECKED is not PASS.
   ALLOW  silent. A payload with no image, a non-image field, or every image within budget.
 
@@ -28,7 +32,7 @@ BLOCK beats ASK when both occur. Other actions of the same tool (list, publish, 
 field changes) are not inspected.
 
 Not covered: images already stored in Webflow that a write only references by fileId
-(no url to probe); Designer-API image tools; data_assets_tool; a URL whose headers lie.
+(no url to probe); Designer-API image tools; a URL whose headers lie.
 The probe runs from the session container, so a URL only reachable from elsewhere asks.
 
 Self-test: python3 image-weight-guard.py --selftest
@@ -60,6 +64,7 @@ IMAGE_FIELD_WORDS = frozenset({"image", "images", "img", "photo", "photos", "thu
                                "avatar", "avatars", "banner", "banners", "cover", "covers"})
 FIELD_TOKEN_SPLIT = re.compile(r"[-_\s.]+|(?<=[a-z0-9])(?=[A-Z])")
 IMG_SRC = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*[\"']([^\"']+)[\"']", re.I)
+UPLOAD_OK_EXT = re.compile(r"\.(?:webp|avif|svg)$", re.I)
 CMS_ACTIONS = ("create_collection_items", "update_collection_items")
 FIX = ("Fix: route the image through generated-image-intake "
        "(webflow/bulk-operations/generated-image-intake: target article_hero for a Blog Post "
@@ -119,6 +124,10 @@ def image_urls(tool_name: str, tool_input: dict) -> list[str] | None:
             up = a.get("upload_image_by_url")
             if isinstance(up, dict):
                 found.append(str(up.get("url") or "").strip())
+        elif low.endswith("__data_assets_tool") or low == "data_assets_tool":
+            imp = a.get("import_image_from_url")
+            if isinstance(imp, dict):
+                found.append(str(imp.get("url") or "").strip())
         elif low.endswith("__data_cms_tool") or low == "data_cms_tool":
             for act in CMS_ACTIONS:
                 body = a.get(act)
@@ -126,6 +135,27 @@ def image_urls(tool_name: str, tool_input: dict) -> list[str] | None:
                     _walk(body.get("request"), "", found)
     seen: set[str] = set()
     return [u for u in found if not (u in seen or seen.add(u))]
+
+
+def upload_verdicts(tool_name: str, tool_input: dict) -> tuple[list[str], list[str]]:
+    """(blocks, asks) for the image files a create_asset call opens an upload for (bbm-work #3159).
+
+    The call carries a file name and a hash, never a size: a wrong format is known from the
+    extension, a right one still leaves the weight unknown. A non-image file is not ours."""
+    if not (tool_name or "").lower().endswith("data_assets_tool"):
+        return [], []
+    blocks: list[str] = []
+    asks: list[str] = []
+    for a in _actions(tool_input) or []:
+        up = a.get("create_asset") if isinstance(a, dict) else None
+        name = str(up.get("file_name") or "").strip() if isinstance(up, dict) else ""
+        if not IMAGE_EXT.search(name):
+            continue
+        if UPLOAD_OK_EXT.search(name):
+            asks.append(f"{name}: file upload, the call does not carry its size")
+        else:
+            blocks.append(f"{name}: not a WebP/AVIF/SVG file")
+    return blocks, asks
 
 
 # --- probing (the only I/O; replaced in the selftest) ---------------------------------------
@@ -182,7 +212,7 @@ def judge(url: str, size: int | None, ctype: str | None, problem: str | None) ->
 def evaluate(tool_name: str, tool_input: dict, probe_fn=None, deadline: float = DEADLINE_S) -> tuple[str, str] | None:
     low = (tool_name or "").lower()
     if not (low.startswith("mcp__") or "__" not in low) or not (
-            low.endswith("data_cms_tool") or low.endswith("asset_tool")):
+            low.endswith(("data_cms_tool", "asset_tool", "data_assets_tool"))):
         return None
     urls = image_urls(tool_name, tool_input)
     if urls is None:
@@ -201,8 +231,7 @@ def evaluate(tool_name: str, tool_input: dict, probe_fn=None, deadline: float = 
                 results[u] = f.result()
     finally:
         ex.shutdown(wait=False)  # a straggling probe must not hold the verdict back
-    blocks: list[str] = []
-    asks: list[str] = []
+    blocks, asks = upload_verdicts(tool_name, tool_input)
     for u in urls:
         verdict, why = judge(u, *(results.get(u) or (None, None, "probe timed out or crashed")))
         (blocks if verdict == "block" else asks if verdict == "ask" else []).append(why)
@@ -345,6 +374,26 @@ def _selftest() -> int:
     ck(v("mcp__Webflow__data_pages_tool", cms({"main-image": {"url": "https://x/jpeg3mb.jpg"}})) is None,
        "other tools are not this guard's")
     ck(v("Bash", {"command": "ls"}) is None, "Bash untouched")
+
+    # data_assets_tool (bbm-work #3159): the import by URL and the file upload of the newer asset tool
+    NEW = "mcp__Webflow__data_assets_tool"
+
+    def new(action: str, **body) -> dict:
+        return {"actions": [{"label": "l", action: {"site_id": "s", **body}}]}
+    ck(v(NEW, new("import_image_from_url", page_id="p", url="https://x/jpeg3mb.jpg")) == "deny", "#3159: import of a 3 MB jpeg blocks")
+    ck(v(NEW, new("import_image_from_url", page_id="p", url="https://x/ok330.webp")) is None, "#3159: import of a 330 KB webp allows")
+    ck(v(NEW, new("import_image_from_url", page_id="p")) == "ask", "#3159: an import with no url asks")
+    r = evaluate(NEW, new("create_asset", file_name="Hero.JPG", file_hash="0"), stub)
+    ck(r is not None and r[0] == "deny" and "Hero.JPG" in r[1] and "generated-image-intake" in r[1], "#3159: a .jpg file upload blocks, with the fix")
+    r = evaluate(NEW, new("create_asset", file_name="hero.webp", file_hash="0"), stub)
+    ck(r is not None and r[0] == "ask" and "does not carry its size" in r[1], "#3159: a .webp file upload asks, its size is unknown")
+    ck(v(NEW, new("create_asset", file_name="guide.pdf", file_hash="0")) is None, "#3159: a non-image upload is not ours")
+    ck(v(NEW, {"actions": [None, {"create_asset": "x"}, {"list_assets": {"site_id": "s"}}]}) is None, "#3159: reads and junk actions pass")
+    ck(v(NEW, new("update_asset", asset_id="a", display_name="hero.jpg")) is None, "#3159: a rename is not an upload")
+    ck(v(NEW, {"actions": "{not json"}) == "ask", "#3159: unreadable actions ask on this tool too")
+    ck(image_urls("data_assets_tool", new("import_image_from_url", url="https://x/a.webp")) == ["https://x/a.webp"], "#3159: bare tool name")
+    ck(v(NEW, asset("https://x/jpeg3mb.jpg")) is None and v(ASSET, new("create_asset", file_name="a.jpg")) is None,
+       "#3159: each asset tool is judged by its own actions")
 
     # cap and crash/timeouts never pass silently
     many = {f"i{n}-image": {"url": "https://x/ok330.webp"} for n in range(3)}
