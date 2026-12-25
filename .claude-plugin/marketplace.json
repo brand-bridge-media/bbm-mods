@@ -167,7 +167,7 @@
     {
       "name": "t2-evidence-fill",
       "source": "./claude-mods/t2-evidence-fill",
-      "description": "When a session opens or edits a T2 pull request on bbm-infrastructure, inserts the ## Evidence section if missing, fills Tests from the counts of the session's own test runs, and refuses to mark the PR ready while a slot is empty (LC-2156). Slots and judge are read from scripts/ci/t2_evidence.*. Fails open."
+      "description": "When a session opens or edits a T2 pull request on bbm-infrastructure, inserts the ## Evidence section if it is missing, fills Tests from the counts of the test runs the session just did, and refuses to mark the PR ready while a slot is still empty (LC-2156). A PR opened with gh api is read when the session subscribes to it, and its empty slots are named, never refused (bbm-work#3159). Slots and judge are read from scripts/ci/t2_evidence.*. Fails open."
     },
     {
       "name": "lch600-review-gate",

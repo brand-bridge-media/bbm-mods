@@ -9,11 +9,17 @@ import { resultText, toastText } from './py'
 //      line, so it can be pasted into the Tests slot later;
 //   2. when the session creates or edits a PR on a repo whose checkout carries scripts/ci/t2_evidence.py, and the
 //      PR is T2, it inserts the section if missing, fills Tests from (1), and lets the call through rewritten;
-//   3. when the call would make that T2 PR ready for review while a slot is still empty, it refuses with the gaps.
+//   3. when the call would make that T2 PR ready for review while a slot is still empty, it refuses with the gaps;
+//   4. when the session subscribes to a PR it opened another way, it reads that PR and names the same gaps
+//      (bbm-work#3159). Project threads have no GitHub connector: they open PRs with `gh api` inside shell scripts, so (2)
+//      and (3) never saw them. The body, branch and draft state are read from GitHub after the fact instead of guessed
+//      from the shell text, which is why this path only tells and never refuses.
 // All decisions live in ./t2-evidence-fill.py (its --selftest is the mutation-tested part); this file only
 // gathers facts and acts. Fails open everywhere: a bug here must never stop a PR or a command.
 
 const PR_TOOL = /^mcp__(github|GitHub_Custom)__(create_pull_request|update_pull_request)$/
+const SUBSCRIBE_TOOL = /^mcp__.*__subscribe_pr_activity$/ // every session calls it right after it opens a PR
+const SUBSCRIBED = /^\s*Subscribed to activity on /i // the tool's own success line; a refusal or a shared watch differs
 // Cheap pre-filter so ordinary commands never start Python; the helper applies the real rule.
 const TEST_HINT = /selftest|mutate\.py|preflight|pytest|plugin\s+test|unittest|\btest\b/i
 const STORE_KEY = 'testCounts'
@@ -21,6 +27,8 @@ const KEEP = 8
 const MAX_AGE_MS = 6 * 60 * 60 * 1000 // counts older than this belong to other work
 const HELPER = 't2-evidence-fill.py'
 const TIMEOUT_MS = 60_000
+
+const told = new Set<string>() // PRs the connector path already spoke about, `owner/repo#n`
 
 type Count = { source: string; line: string; at: number }
 
@@ -83,6 +91,23 @@ function gapList(missing: unknown): string {
     .map((m: any) => `- ${m?.[0]}: ${m?.[1]}. How: ${m?.[2]}`).join('\n')
 }
 
+/** The PR as GitHub has it now, read with the `gh` command. */
+async function ghPr($: any, owner: string, repo: string, n: number): Promise<{ head: string; body: string; draft: boolean } | undefined> {
+  try {
+    const r = await $.process.run(['gh', 'api', `repos/${owner}/${repo}/pulls/${n}`], { timeoutMs: 15_000 })
+    if (r?.exitCode !== 0) return undefined
+    const pr = JSON.parse(String(r.stdout ?? ''))
+    // A fork's branch, or a PR that is already closed, is not one this session opened and can still fix.
+    if (pr?.state !== 'open' || pr?.head?.repo?.full_name !== pr?.base?.repo?.full_name || !pr?.head?.ref) return undefined
+    return { head: String(pr.head.ref), body: typeof pr.body === 'string' ? pr.body : '', draft: pr.draft === true }
+  } catch { return undefined }
+}
+
+/** The Evidence section of a body the helper filled, to paste. */
+function evidenceSection(body: unknown): string {
+  return /^## Evidence\b[\s\S]*?(?=^## |(?![\s\S]))/m.exec(String(body ?? ''))?.[0].trim() ?? ''
+}
+
 export const register: Register = on => {
   // (1) Keep the count line of each successful test run.
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
@@ -130,10 +155,13 @@ export const register: Register = on => {
       }
     }
 
+    // The connector path tells the session itself, so its later subscription is not told twice.
     const rewritten = typeof out.body === 'string' && out.body !== (body ?? '')
     const ran = await next(rewritten ? { ...ev, body: out.body } as any : ev)
     if (ran.deny !== undefined || ran.isError) return ran
     try {
+      const made = isCreate ? /\/pull\/(\d+)/.exec(resultText(ran as any))?.[1] : e.pullNumber
+      if (made) told.add(`${e.owner}/${e.repo}#${made}`.toLowerCase())
       const notes: string[] = []
       if (rewritten && Array.isArray(out.changed) && out.changed.length) {
         notes.push(say($, `Evidence section (${out.tier}): ${out.changed.join('; ')}.`))
@@ -149,5 +177,30 @@ export const register: Register = on => {
       return notes.length ? { ...ran, context: [...(ran.context ?? []), ...notes] } : ran
     } catch { return ran } // a note that fails to build never hides the PR the call created
   // Fail open: before the call ran, let it through untouched; never run it twice.
+  }).catch(($, e, next) => (next.called ? { deny: '[mod:t2-evidence-fill] internal error after the call ran; it did run.' } : next(e)))
+
+  // (4) A PR opened with `gh api`: read it once the session subscribes to it, and say what its Evidence section lacks.
+  on('tool.call', { tool: SUBSCRIBE_TOOL }, async ($, ev, next) => {
+    const ran = await next(ev)
+    if (ran.deny !== undefined || ran.isError) return ran
+    try {
+      const e = ev as unknown as Record<string, any>
+      const key = `${e.owner}/${e.repo}#${e.pullNumber}`.toLowerCase()
+      if (!SUBSCRIBED.test(resultText(ran as any)) || told.has(key)) return ran
+      const pr = await ghPr($, String(e.owner), String(e.repo), Number(e.pullNumber))
+      if (!pr) return ran
+      const out = await helper($, { mode: 'fill', owner: e.owner, repo: e.repo, head: pr.head, body: pr.body, ready: false, counts: await freshCounts($) })
+      if (!out?.applicable || !Array.isArray(out.missing)) return ran
+      const section = out.body !== pr.body ? evidenceSection(out.body) : ''
+      if (!out.missing.length && !section) return ran
+      told.add(key)
+      const note = say($, `${key} is a ${out.tier} PR and its Evidence section is not complete (LC-2153: the operator approves from this `
+        + `proof, not from the diff).${pr.draft ? '' : ' It is already up for review, so fix this before anything else.'} Edit the PR body now `
+        + `(gh api -X PATCH repos/${e.owner}/${e.repo}/pulls/${e.pullNumber} -F body=@<body.md>).`
+        + (out.missing.length ? `\nStill empty (fill each, or write \`n/a: <reason>\`):\n${gapList(out.missing)}` : '')
+        + (section ? `\nThe section with what this session's own test runs could fill in:\n${section}` : '')
+        + (skippedList(out.skipped) ? `\nNOT CHECKED, test runs left out because they do not test this PR's head:\n${skippedList(out.skipped)}` : ''))
+      return { ...ran, context: [...(ran.context ?? []), note] }
+    } catch { return ran } // a note that fails to build never hides the subscription
   }).catch(($, e, next) => (next.called ? { deny: '[mod:t2-evidence-fill] internal error after the call ran; it did run.' } : next(e)))
 }

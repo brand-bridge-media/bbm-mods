@@ -202,3 +202,82 @@ test('nothing skipped, no NOT CHECKED note', async ($: any, on: any) => {
   const r: any = await $.tool.call(CREATE())
   expect((r.context ?? []).join('\n')).not.toContain('NOT CHECKED')
 })
+
+// (4) bbm-work#3159: project threads open PRs with `gh api`; the subscription that follows is where the mod sees them.
+const SUB = (over: Record<string, unknown> = {}) => ({ tool: 'mcp__claude-code-remote__subscribe_pr_activity', owner: 'brand-bridge-media',
+  repo: 'bbm-infrastructure', pullNumber: 7, ...over }) as any
+const same = { full_name: 'brand-bridge-media/bbm-infrastructure' }
+const LIVE = { state: 'open', draft: false, body: 'B', head: { ref: 'work1-x', repo: same }, base: { repo: same } }
+
+function thread(on: any, o: { fill?: unknown; pr?: unknown; ghExit?: number; said?: string } = {}) {
+  mock.store(on)
+  mock.clock(on, { now: NOW })
+  const gh: string[][] = []
+  const fills: any[] = []
+  const toasts: string[] = []
+  on('ui.toast', (_$: any, e: any) => { toasts.push(e.text); return { value: undefined } as any })
+  on('process.run', (_$: any, e: any) => {
+    if (e.argv[0] === 'gh') {
+      gh.push([...e.argv])
+      return { value: { exitCode: o.ghExit ?? 0, stdout: JSON.stringify(o.pr ?? LIVE), stderr: '' } } as any
+    }
+    fills.push(JSON.parse(String(e.init?.stdin ?? '{}')))
+    return { value: { exitCode: 0, stdout: JSON.stringify(o.fill ?? FILLED), stderr: '' } } as any
+  })
+  on('tool.call', (_$: any, e: any) => {
+    const text = /subscribe/.test(e.tool) ? (o.said ?? 'Subscribed to activity on brand-bridge-media/bbm-infrastructure#7.')
+      : 'https://github.com/brand-bridge-media/bbm-infrastructure/pull/7'
+    return { result: text, text } as any
+  })
+  return { gh, fills, toasts }
+}
+const context = (r: any) => (r.context ?? []).join('\n')
+
+test('a PR opened with gh api is read once subscribed to, and its gaps are named', async ($: any, on: any) => {
+  const w = thread(on)
+  const r: any = await $.tool.call(SUB())
+  expect(w.gh).toEqual([['gh', 'api', 'repos/brand-bridge-media/bbm-infrastructure/pulls/7']])
+  expect(w.fills[0]).toMatchObject({ mode: 'fill', head: 'work1-x', body: 'B', ready: false })
+  expect(r.deny).toBeUndefined()
+  expect(context(r)).toContain('[mod:t2-evidence-fill] brand-bridge-media/bbm-infrastructure#7 is a tier:T2 PR')
+  expect(context(r)).toContain('already up for review')
+  expect(context(r)).toContain('- What it does: empty. How: one sentence')
+  expect(context(r)).toContain('## Evidence\n- **Tests:** a.py: 3 passed')
+  expect(w.toasts.length).toBe(1)
+  await $.tool.call(SUB()) // told once
+  expect(w.gh.length).toBe(1)
+})
+
+test('a draft is told without the hurry, and left-out runs are named', async ($: any, on: any) => {
+  thread(on, { pr: { ...LIVE, draft: true }, fill: { ...FILLED, body: 'B', skipped: ['a.py: ran on branch x'] } })
+  const r: any = await $.tool.call(SUB({ pullNumber: 8 }))
+  expect(context(r)).not.toContain('already up for review')
+  expect(context(r)).not.toContain('could fill in')
+  expect(context(r)).toContain('- a.py: ran on branch x')
+})
+
+for (const [i, [name, o]] of ([
+  ['a T1 PR', { fill: { applicable: false, why: 'tier:T1' } }],
+  ['a complete section', { fill: { applicable: true, tier: 'tier:T2', body: 'B', changed: [], missing: [] } }],
+  ['a helper that answers nonsense', { fill: { applicable: true } }],
+  ['a closed PR', { pr: { ...LIVE, state: 'closed' } }],
+  ['a fork PR', { pr: { ...LIVE, head: { ref: 'x', repo: { full_name: 'someone/fork' } } } }],
+  ['a PR that cannot be read', { ghExit: 1 }],
+  ['a refused subscription', { said: 'Another session is already watching this PR.' }],
+] as const).entries()) {
+  test(`subscribing to ${name} adds no note`, async ($: any, on: any) => {
+    const w = thread(on, o as any)
+    const r: any = await $.tool.call(SUB({ pullNumber: 20 + i }))
+    expect(r.context ?? []).toEqual([])
+    expect(r.deny).toBeUndefined()
+    expect(w.toasts).toEqual([])
+  })
+}
+
+test('a PR the connector path already spoke about is not told twice', async ($: any, on: any) => {
+  const w = thread(on)
+  await $.tool.call(CREATE())
+  const r: any = await $.tool.call(SUB())
+  expect(w.gh).toEqual([])
+  expect(r.context ?? []).toEqual([])
+})
