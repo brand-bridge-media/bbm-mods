@@ -208,6 +208,11 @@
       "name": "decision-owner-check",
       "source": "./claude-mods/decision-owner-check",
       "description": "Separation of duties (LC-2771): shadow note (enforce: refuse once) when a reply or decision card asks the operator for another track's decision; the asker says at most 'Waiting on <track>: <what>'."
+    },
+    {
+      "name": "thread-reminder-guard",
+      "source": "./claude-mods/thread-reminder-guard",
+      "description": "A project thread that schedules its own wake-up for a later day must also set the visible thread reminder (WORK-3154): advice on the scheduling call, a logged would-block at the turn end (enforce: one refusal)."
     }
   ],
   "description": "Claude Code mods (plugins of function hooks) for Brand Bridge Media sessions; sources live in claude-mods/."

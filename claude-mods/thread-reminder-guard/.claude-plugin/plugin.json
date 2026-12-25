@@ -1,0 +1,9 @@
+{
+  "name": "thread-reminder-guard",
+  "version": "0.1.1798230219",
+  "description": "A project thread that schedules its own wake-up for a later day must also set the visible thread reminder (WORK-3154): advice when the wake-up is scheduled, and at the end of the turn a logged would-block (shadow) or one refusal (enforce).",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "Brand Bridge Media"
+  }
+}

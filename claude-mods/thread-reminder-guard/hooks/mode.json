@@ -1,0 +1,5 @@
+{
+ "_why": "bbm-work #3154, operating value 1: a guard that does not protect money or a publish logs before it blocks. shadow = advice on the scheduling call plus one guard_events row (would-block) per missed wake-up, the turn always ends. enforce = refuse the end of the turn once per wake-up. off = nothing. On review_by, read the would-block rows (select * from guard_events where mod = 'thread-reminder-guard') and flip to enforce by PR, or cut the mod.",
+ "mode": "shadow",
+ "review_by": "2027-01-08"
+}
