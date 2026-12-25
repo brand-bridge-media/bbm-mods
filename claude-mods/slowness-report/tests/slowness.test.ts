@@ -1,7 +1,7 @@
-import { test, expect } from 'claude-code/testing'
+import { test, expect, mock } from 'claude-code/testing'
 
 import {
-  BUDGET_MS, CAUSE_TICKETS, LOG, OWN, STAGES, WAKE_AT_MS, causeTicketFor, decide, issueRef, issueStateFrom, issueUrl,
+  BUDGET_MS, CAUSE_TICKETS, LOG, OWN, STAGES, WAKE_AT_MS, causeTicketFor, decide, freshlyOpened, issueRef, issueStateFrom, issueUrl,
   normalisePr, occurrenceBody, operatorAsk, parseCheckRuns, parsePr, prNumberFrom, readReport, routeOccurrence,
   summariseRuns, timing,
 } from '../hooks/logic'
@@ -179,7 +179,8 @@ test('a closed cause_ticket owner is read first and the comment lands on the log
 
 test('when no connector takes the comment, the session gets the full body and the gh fallback, never a new issue', async ($: any, on: any) => {
   on('clock.now', () => ({ value: T0 }) as any)
-  on('mcp.call', () => ({ value: { isError: true, content: [{ type: 'text', text: 'denied' }] } }) as any)
+  on('mcp.call', () => ({ value: { isError: true, content: [{ type: 'text', text: 'no such server' }] } }) as any)
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: 'gh: denied (HTTP 403)' } }) as any)
   const r: any = await $.tool.call({ tool: 'mcp__slowness-report__report', subject: 's', stage: 'other', cause: 'c', evidence: 'e', fix: 'f' })
   const out = String(r.result ?? r.text)
   expect(out).toContain('GitHub did not take the occurrence')
@@ -201,4 +202,81 @@ test('a write that fails on the connector that answered the read falls through t
   expect(String(r.result ?? r.text)).toContain('recorded one occurrence on brand-bridge-media/bbm-work#418')
   const writes = calls.filter(c => c.tool === 'add_issue_comment').map(c => c.server)
   expect(writes).toEqual(['github', 'GitHub_Custom'])
+})
+
+// bbm-work#3159: project threads open PRs with `gh api`, have no GitHub connector, and subscribe to the PR right after.
+const SUBSCRIBE = { tool: 'mcp__claude-code-remote__subscribe_pr_activity', owner: 'brand-bridge-media', repo: 'bbm-infrastructure', pullNumber: 7 }
+const prJson = (createdAt: number, more = {}) => JSON.stringify({ number: 7, state: 'open', merged: false, mergeable_state: 'blocked', created_at: new Date(createdAt).toISOString(), ...more })
+
+test('freshlyOpened: only an open PR younger than one budget starts a clock', () => {
+  expect(freshlyOpened(prJson(T0 - MIN), T0)).toBe(T0 - MIN)
+  expect(freshlyOpened(prJson(T0 - BUDGET_MS + 1000), T0)).toBe(T0 - BUDGET_MS + 1000)
+  expect(freshlyOpened(prJson(T0 - BUDGET_MS), T0)).toBeUndefined() // opened elsewhere, only watched here
+  expect(freshlyOpened(prJson(T0 - MIN, { state: 'closed' }), T0)).toBeUndefined()
+  for (const t of ['', 'not json', '[]', '{"state":"open"}', '{"state":"open","created_at":"soon"}', '{"state":"open","created_at":5}']) {
+    expect(freshlyOpened(t, T0)).toBeUndefined()
+  }
+})
+
+test('a PR opened with gh api gets a clock, is read with gh, and the occurrence is written with gh', async ($: any, on: any) => {
+  const runs: string[][] = []
+  let now = T0
+  on('clock.now', () => ({ value: now }) as any)
+  on('mcp.call', () => ({ value: { isError: true, content: [{ type: 'text', text: 'no such server' }] } }) as any)
+  on('process.run', (_$: any, e: any) => {
+    if (e.argv[2] === 'repos/brand-bridge-media/bbm-infrastructure/pulls/7') return { value: { exitCode: 0, stdout: prJson(T0 - 2 * MIN), stderr: '' } } as any
+    runs.push(e.argv)
+    return { value: { exitCode: 0, stdout: '{"id":9}', stderr: '' } } as any
+  })
+  on('tool.call', (_$: any, e: any) => (e.tool === SUBSCRIBE.tool ? { result: 'Subscribed', text: 'Subscribed' } : undefined) as any)
+  const ran: any = await $.tool.call(SUBSCRIBE)
+  expect(ran.text).toBe('Subscribed')
+  now = T0 + 42 * MIN
+  const body = 'x"; $(rm -rf /)'
+  const r: any = await $.tool.call({ tool: 'mcp__slowness-report__report', subject: 's', stage: 'runner_queue', cause: body, evidence: 'e', fix: 'f', pr: 'https://github.com/brand-bridge-media/bbm-infrastructure/pull/7' })
+  expect(String(r.result ?? r.text)).toContain('recorded one occurrence on brand-bridge-media/bbm-work#2893')
+  expect(runs.length).toBe(1)
+  expect(runs[0]!.slice(0, 5)).toEqual(['gh', 'api', '-X', 'POST', 'repos/brand-bridge-media/bbm-work/issues/2893/comments'])
+  expect(runs[0]![6]).toContain('waited 44 min') // counted from the PR's own created_at, not from the subscribe
+  expect(runs[0]![6]).toContain(body) // one argument, untouched by any shell
+  // the same PR is one occurrence
+  const again: any = await $.tool.call({ tool: 'mcp__slowness-report__report', subject: 's', stage: 'runner_queue', cause: 'c', evidence: 'e', fix: 'f', pr: 'brand-bridge-media/bbm-infrastructure#7' })
+  expect(String(again.result ?? again.text)).toContain('already recorded')
+  expect(runs.length).toBe(1)
+})
+
+test('past its budget, a gh-opened PR is read with gh and wakes the session once', async ($: any, on: any) => {
+  const clock = mock.clock(on, { now: T0 })
+  const paths: string[] = []
+  const wakes: string[] = []
+  on('prompt.submit', (_$: any, e: any) => { wakes.push(e.text); return { text: e.text } as any })
+  on('ui.toast', () => ({ value: undefined }) as any)
+  on('process.run', (_$: any, e: any) => {
+    paths.push(e.argv[2])
+    const stdout = e.argv[2].includes('check-runs') ? '{"check_runs":[{"name":"quick","status":"queued","conclusion":null}]}' : prJson(T0)
+    return { value: { exitCode: 0, stdout, stderr: '' } } as any
+  })
+  on('tool.call', (_$: any, e: any) => (e.tool === SUBSCRIBE.tool ? { result: 'Subscribed', text: 'Subscribed' } : undefined) as any)
+  await $.tool.call(SUBSCRIBE)
+  await $.tool.call(SUBSCRIBE) // subscribing twice is one clock
+  await clock.advance(BUDGET_MS + 7 * MIN)
+  expect(paths).toContain('repos/brand-bridge-media/bbm-infrastructure/pulls/7')
+  expect(paths).toContain('repos/brand-bridge-media/bbm-infrastructure/commits/refs%2Fpull%2F7%2Fhead/check-runs?per_page=100')
+  expect(wakes.length).toBe(1)
+  expect(wakes[0]).toContain('1 queued (quick)')
+})
+
+test('subscribing to an old PR, or a subscribe that fails, starts no clock', async ($: any, on: any) => {
+  const clock = mock.clock(on, { now: T0 })
+  const wakes: string[] = []
+  let fail = false
+  on('prompt.submit', (_$: any, e: any) => { wakes.push(e.text); return { text: e.text } as any })
+  on('ui.toast', () => ({ value: undefined }) as any)
+  on('process.run', () => ({ value: { exitCode: 0, stdout: prJson(fail ? T0 : T0 - 2 * BUDGET_MS), stderr: '' } }) as any)
+  on('tool.call', (_$: any, e: any) => (e.tool === SUBSCRIBE.tool ? { result: 'x', text: 'x', isError: fail } : undefined) as any)
+  await $.tool.call(SUBSCRIBE)
+  fail = true
+  await $.tool.call({ ...SUBSCRIBE, pullNumber: 8 })
+  await clock.advance(BUDGET_MS + 7 * MIN)
+  expect(wakes.length).toBe(0)
 })

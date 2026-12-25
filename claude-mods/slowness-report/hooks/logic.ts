@@ -62,6 +62,22 @@ export function prNumberFrom(text: string): number | undefined {
   return all.length ? Number(all[all.length - 1]![1]) : undefined
 }
 
+/** The clock's server when a session has no GitHub connector (bbm-work#3159): the `gh` command. */
+export const GH = 'gh'
+
+/**
+ * When a PR the session just subscribed to was opened, if that is a fresh, open PR (bbm-work#3159). Project threads open
+ * PRs with `gh api`, where no tool call carries the number, but every session subscribes to the PR it opened, and that
+ * call names it. Reading the number out of a shell command's output was tried first and guessed wrong too easily.
+ * A PR older than one budget was opened elsewhere: watching it is not opening it, so it gets no clock.
+ */
+export function freshlyOpened(text: string, now: number): number | undefined {
+  const v = json(text) as any
+  if (parsePr(text)?.state !== 'open' || typeof v.created_at !== 'string') return undefined
+  const at = Date.parse(v.created_at)
+  return now - at < BUDGET_MS ? at : undefined // an unreadable date is NaN, which is never below the budget
+}
+
 /** pull_request_read `get` text -> the facts a stall needs. Undefined when unreadable. */
 export function parsePr(text: string): PrFacts | undefined {
   const v = json(text) as any

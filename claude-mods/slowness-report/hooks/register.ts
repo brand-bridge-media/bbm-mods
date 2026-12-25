@@ -3,8 +3,8 @@ import type { Register } from 'claude-code'
 
 import type { Clock } from '../types'
 import {
-  CAUSE_TICKETS, LOG, OWN, POLL_MS, STAGES, causeTicketFor, clockKey, decide, issueRef, issueStateFrom, issueUrl,
-  normalisePr, occurrenceBody, operatorAsk, parseCheckRuns, parsePr, prNumberFrom, readReport, routeOccurrence,
+  CAUSE_TICKETS, GH, LOG, OWN, POLL_MS, STAGES, causeTicketFor, clockKey, decide, freshlyOpened, issueRef, issueStateFrom,
+  issueUrl, normalisePr, occurrenceBody, operatorAsk, parseCheckRuns, parsePr, prNumberFrom, readReport, routeOccurrence,
   timing,
 } from './logic'
 import type { Observation, Report } from './logic'
@@ -16,8 +16,9 @@ const clocks = atom({ plugin: 'slowness-report', key: 'clocks' } as const, [] as
 // Set by /slow; the next report is recorded as the operator's.
 const operatorAsked = atom({ plugin: 'slowness-report', key: 'operatorAsked' } as const, false)
 
-// The GitHub connector is named differently across sessions (same list as ci-preflight); try each in order.
-const GITHUB_SERVERS = ['github', 'GitHub_Custom']
+// The GitHub connector is named differently across sessions (same list as ci-preflight); try each in order. GH is the
+// `gh` command, last: project threads have no connector (bbm-work#3159).
+const GITHUB_SERVERS = ['github', 'GitHub_Custom', GH]
 const pendingWakes: string[] = []
 let ticking = false
 let busy = false
@@ -30,10 +31,30 @@ async function mcp($: any, server: string, tool: string, args: Record<string, un
   return (await mcpCall($, server, tool, args)).text
 }
 
+// The four GitHub calls this mod makes, as `gh api` argument lists (bbm-work#3159). The body travels as one argument,
+// never through a shell, so nothing in it can run.
+function ghArgs(tool: string, a: Record<string, any>): string[] | undefined {
+  const repo = `repos/${a.owner}/${a.repo}`
+  if (tool === 'pull_request_read' && a.method === 'get') return [`${repo}/pulls/${a.pullNumber}`]
+  if (tool === 'pull_request_read' && a.method === 'get_check_runs') return [`${repo}/commits/refs%2Fpull%2F${a.pullNumber}%2Fhead/check-runs?per_page=100`]
+  if (tool === 'issue_read') return [`${repo}/issues/${a.issue_number}`]
+  if (tool === 'add_issue_comment') return ['-X', 'POST', `${repo}/issues/${a.issue_number}/comments`, '-f', `body=${a.body}`]
+  return undefined
+}
+
+async function ghCall($: any, tool: string, args: Record<string, unknown>): Promise<{ text?: string, error?: string }> {
+  const argv = ghArgs(tool, args)
+  if (!argv) return { error: `no gh form of ${tool}` }
+  const r = await $.process.run(['gh', 'api', ...argv], { timeoutMs: 20_000 })
+  return r?.exitCode === 0 ? { text: String(r.stdout ?? '') }
+    : { error: String(r?.stderr || r?.stdout || 'gh failed').slice(0, 300) }
+}
+
 // Why (LCH-600): the first live wake (#2897, 2026-11-05) got "did not take the occurrence" with no reason,
 // so nobody could tell a guard denial from a wrong server name. The error text now travels with the fallback.
 async function mcpCall($: any, server: string, tool: string, args: Record<string, unknown>): Promise<{ text?: string, error?: string }> {
   try {
+    if (server === GH) return await ghCall($, tool, args)
     const r = await $.mcp.call(server, tool, args)
     return r.isError ? { error: textOf(r).slice(0, 300) || 'isError with no text' } : { text: textOf(r) }
   } catch (err) { return { error: String((err as Error)?.message ?? err).slice(0, 300) } }
@@ -194,6 +215,21 @@ export const register: Register = on => {
     await start($, { owner: String(a.owner), repo: String(a.repo), number, server: String(a.tool).split('__')[1] ?? 'github' })
     return ran
   // Fail open: a bug here must never change the tool call's outcome.
+  }).catch(($, e, next) => next(e))
+
+  // The same clock for a PR opened with `gh api`: the session subscribes to it right after (bbm-work#3159).
+  on('tool.call', { tool: /^mcp__.*__subscribe_pr_activity$/ }, async ($, e, next) => {
+    const ran = await next(e)
+    if (ran.deny !== undefined || ran.isError) return ran
+    try {
+      const a = e as any
+      const pr = { owner: String(a.owner ?? ''), repo: String(a.repo ?? ''), number: Number(a.pullNumber) }
+      if (!pr.owner || !pr.repo || !Number.isInteger(pr.number)) return ran
+      const text = await mcp($, GH, 'pull_request_read', { method: 'get', owner: pr.owner, repo: pr.repo, pullNumber: pr.number })
+      const openedAt = freshlyOpened(text ?? '', await $.clock.now())
+      if (openedAt !== undefined) await start($, { ...pr, server: GH }, openedAt)
+    } catch { /* a clock that does not start never changes the subscription */ }
+    return ran
   }).catch(($, e, next) => next(e))
 
   on('tool.call', { tool: /^mcp__.*__enable_pr_auto_merge$/ }, async ($, e, next) => {
