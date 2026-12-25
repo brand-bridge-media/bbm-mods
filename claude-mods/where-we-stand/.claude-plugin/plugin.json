@@ -1,6 +1,6 @@
 {
   "name": "where-we-stand",
-  "version": "0.3.1798079413",
+  "version": "0.3.1798234080",
   "description": "When a session starts diagnosing a recurring problem or is about to state a ticket's or article's status, looks the topic up read-only (knowledge, the GitHub issue's newest comment, pull requests, production) and injects one answer card: know / state / verified | not verified | conflict. Once per topic, three per session.",
   "author": {
     "name": "Brand Bridge Media"

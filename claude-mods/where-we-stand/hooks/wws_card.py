@@ -40,8 +40,15 @@ KEY = C.KEY
 PROJECTS = frozenset({"LC", "LCH", "LCC", "BBM"})  # retired Jira keys; what the Stop guards hold a reply to
 ISSUE_KEYS = frozenset({"WORK", "HEALTH"})  # GitHub issues (bbm-work, bbm-health-issues): the only tickets with a live state
 SHOWN = {"jira": "issue"}  # the receipt kept its old internal name; a reader sees what it reads today
-OTHER_REPOS = ("bbm-refresh-agent", "bbm-guardrails", "claude-skills", "bbm-content", "bbm-mods")
+OTHER_REPOS = ("bbm-refresh-agent", "bbm-guardrails", "claude-skills", "bbm-content", "bbm-mods", "bbm-web-apps", "bbm-floorplan", "creator-hub")
+TRACKERS = ("bbm-work", "bbm-health-issues", "bbm")  # issues only: a PR number after one of these names is infra's
 PR_REF = re.compile(r"#(\d{2,5})\b")
+REPO_NAME = re.compile(r"(?<![\w-])(" + "|".join(("bbm-infrastructure", *TRACKERS, *OTHER_REPOS)) + r")(?![\w-])", re.IGNORECASE)
+LINK_AFTER = re.compile(r"\]\(https?://github\.com/[\w.-]+/([\w.-]+)/(pull|issues)/\d+")
+LINK_END = re.compile(r"\]\([^)]*\)?")
+LIST_JOIN = re.compile(r"[\s,/&\[]*(?:and\s*)?\[?")
+ISSUE_WORD = re.compile(r"\b(?:issues?|tickets?|epics?|story|health)\s*\[?$", re.IGNORECASE)
+PR_WORD = re.compile(r"\b(?:PRs?|pull requests?)\s*\[?$", re.IGNORECASE)
 CORRECTS = re.compile(r"correct\w*\s+(?:to|of)\s+memory\s+([0-9a-f]{8})", re.IGNORECASE)
 CLAIM_DATE = re.compile(r"published\s+(?:on\s+)?(\d{4}-\d{2}-\d{2})|(\d{4}-\d{2}-\d{2})[^.\n]{0,30}\bpublished\b|went\s+(?:live|v2)\b[^.\n]{0,40}?\bon\s+(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
 CUES = re.compile(r"\b(?:removed|fixed|fix|shipped|merged|moot|dormant|superseded|root cause|no longer|instead|because|reduced|stagger\w*|budget|retracted|replaced|dropped)\b", re.IGNORECASE)
@@ -143,15 +150,30 @@ def _window(a: dict) -> str:
 
 
 def pr_refs(text) -> list:
-    """PR numbers in the text that could be THIS repo's: a `#n` whose preceding words name another
-    repo (`bbm-refresh-agent #155`) is that repo's number, and checking it here would verify the wrong PR."""
+    """PR numbers in the text that could be bbm-infrastructure's, the only repo this card reads PRs from. A number alone does
+    not say what it is: `bbm-work#2893` is an issue, and reading infra PR 2893 for it put a stranger's merge on the card as
+    VERIFIED (bbm-work#261, 2026-12-25). What decides, in this order: the link the number carries; the word before it
+    (`issue #5` is no PR); the nearest repo named before it; for a list (`bbm-work #18, #25`), the number before it. The
+    trackers hold no PRs, so `PR #7` is still ours after one of their names. A bare `#7` stays a candidate."""
     s = str(text or "")
     out = []
+    end, kept = 0, None  # where the last number stopped, and whether it was ours
     for m in PR_REF.finditer(s):
-        if any(r in s[max(0, m.start() - 45):m.start()].lower() for r in OTHER_REPOS):
-            continue
+        before = s[max(0, m.start() - 45):m.start()]
+        link = LINK_AFTER.match(s, m.end())
+        named = REPO_NAME.findall(before)
+        if link:
+            ours = link.group(1).lower() == "bbm-infrastructure" and link.group(2) == "pull"
+        elif kept is not None and LIST_JOIN.fullmatch(s[end:m.start()]):
+            ours = kept
+        elif ISSUE_WORD.search(before):
+            ours = False
+        else:
+            repo = named[-1].lower() if named else "bbm-infrastructure"
+            ours = repo == "bbm-infrastructure" or (repo in TRACKERS and PR_WORD.search(before) is not None)
+        end, kept = (LINK_END.match(s, m.end()).end() if link else m.end()), ours
         n = int(m.group(1))
-        if n not in out:
+        if ours and n not in out:
             out.append(n)
     return out
 
@@ -397,6 +419,16 @@ def _selftest() -> int:
     ck(pr_refs("bbm-refresh-agent #148/#149 then bbm-infrastructure #1869") == [1869], "a list after another repo's name is that repo's")
     ck(pr_refs("#7 and #12345 and #123456") == [12345], "numbers of two to five digits only")
     ck(pr_refs("see #694, again #694") == [694], "deduped")
+    # bbm-work#261: a number belongs to the repo it was written with.
+    ck(pr_refs("bbm-work#2893 is the log") == [] and pr_refs("brand-bridge-media/bbm-work#2893") == [] and pr_refs("[bbm-work #2893](https://github.com/brand-bridge-media/bbm-work/issues/2893)") == [], "an issue in the tracker is not the infra PR with its number")
+    ck(pr_refs("bbm-work #18, #25, #114 and #121 are closed") == [], "a list after the tracker's name is the tracker's")
+    ck(pr_refs("bbm-work #3158: fixed in PR #7014") == [7014] and pr_refs("bbm-health-issues #1228 [PR #7006]") == [7006], "a tracker holds no PRs: `PR #n` after its name is ours")
+    ck(pr_refs("bbm-web-apps PR #93, #94") == [] and pr_refs("creator-hub #12") == [], "a repo with PRs of its own keeps them")
+    ck(pr_refs("see issue #2893 and tickets #41, #42, PR #694") == [694], "a number called an issue is no PR")
+    ck(pr_refs("[PR #694](https://github.com/brand-bridge-media/bbm-infrastructure/pull/694), [#93](https://github.com/brand-bridge-media/bbm-guardrails/pull/93) and [#94](https://github.com/x/bbm-infrastructure/issues/94)") == [694], "the link decides before any word does")
+    ck(pr_refs("bbm-work#261 [PR #694](https://github.com/brand-bridge-media/bbm-infrastructure/pull/694), #770") == [694, 770], "a list goes on after a linked number")
+    ck(pr_refs("bbm-work#261, then bbm-infrastructure#694") == [694] and pr_refs("bbm-worker #694") == [694], "the nearest name wins; a longer word is not the repo")
+    ck(pr_refs("#694 opens the text") == [694] and pr_refs(" #694") == [694] and pr_refs("bbm-work was updated long after that, on another day, by #694") == [694], "a name more than 45 characters back does not count")
     ck(keys_in("LC-1 SHA-256 UTF-8 LCH-22 lc-3 BBM-9") == ["LC-1", "LCH-22", "BBM-9"], "only our projects are tickets")
     ck(keys_in("LC-1 WORK-2 HEALTH-3", ISSUE_KEYS) == ["WORK-2", "HEALTH-3"] and keys_in("WORK-2 is Done") == [], "issue keys are asked for by name; the Stop guards do not hold a reply to them")
 
