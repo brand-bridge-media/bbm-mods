@@ -1,6 +1,6 @@
 import { test, expect } from 'claude-code/testing'
 
-import { askFor, DESTRUCTIVE_TOOLS, MONEY_TOOLS } from '../hooks/logic'
+import { askFor, askForAction, DESTRUCTIVE_TOOLS, MONEY_TOOLS } from '../hooks/logic'
 
 test('money tools and every Stripe tool ask, naming money', () => {
   for (const t of [...MONEY_TOOLS, 'mcp__Stripe__create_refund']) expect(askFor(t)).toMatch(/^\[mod:spend-delete-ask\] .*moves money/)
@@ -87,4 +87,26 @@ test('sending an email is toasted for the operator; writing the draft passes unt
   expect(toasts.length).toBe(1)
   expect(toasts[0]).toContain('leaves the company')
   expect(reached).toContain('mcp__Gmail__create_draft')
+})
+
+// bbm-work#3158: a site restore asks; watching its progress, and every other Webflow call, does not.
+test('restoring a Webflow backup asks, polling the restore does not', async ($: any, on: any) => {
+  const RESTORE = 'mcp__Webflow__data_site_restore_tool'
+  const restore = { actions: [{ label: 'r', restore_site_backup: { site_id: 's', backup_id: 'b' } }] }
+  const poll = { actions: [{ label: 'p', get_site_restore_task: { site_id: 's', task_id: 't' } }] }
+  expect(askForAction(RESTORE, restore)).toMatch(/^\[mod:spend-delete-ask\] .*whole Webflow site back to an older copy/)
+  expect(askForAction(RESTORE, { input: restore })).toContain('older copy')
+  expect(askForAction('mcp__711821a6-e402-4a05-9590-64b915667d20__data_site_restore_tool', restore)).toContain('older copy')
+  expect(askForAction(RESTORE, { actions: [...poll.actions, ...restore.actions] })).toContain('older copy')
+  for (const quiet of [poll, {}, null, { actions: 'x' }, { actions: [null, 3] }]) expect(askForAction(RESTORE, quiet)).toBeUndefined()
+  expect(askForAction('mcp__Webflow__data_site_backups_tool', { actions: [{ create_site_backup: { site_id: 's' } }] })).toBeUndefined()
+  expect(askForAction('mcp__Other__run', restore)).toBeUndefined()
+
+  const toasts: string[] = []
+  on('ui.toast', (_$: any, e: any) => { toasts.push(e.text); return { value: undefined } as any })
+  on('tool.call', () => ({ result: 'ok', text: 'ok' }) as any)
+  await $.tool.call({ tool: RESTORE, ...poll })
+  expect(toasts.length).toBe(0)
+  await $.tool.call({ tool: RESTORE, ...restore }).catch(() => undefined)
+  expect(toasts[0]).toContain('restore_site_backup')
 })

@@ -47,7 +47,15 @@ const pills = atom({ plugin: 'refresh-run-guard', key: 'pills' } as const, {} as
 const SQL_TOOL = /^mcp__.*__(?:execute_sql|apply_migration)$/
 // One anchored pattern on the Webflow MCP's own data_*_tool names; the connector id is a UUID here, so the
 // connector name cannot be required. Other tools (SQL, ask_webflow_ai) stay on their own matchers.
-const WEBFLOW_TOOL = /^mcp__.*__data_(?:cms|sites|pages)_tool$/
+// `publish` and the `_read` / `_write` splits (bbm-work#3158, 2026-12-25): Webflow moved every publish action into
+// data_publish_tool and announced their removal from data_cms_tool and data_sites_tool, so the guard was watching
+// a door about to close while the new one stood open.
+const WEBFLOW_TOOL = /^mcp__.*__data_(?:cms|sites|pages|publish)(?:_read|_write)?_tool$/
+// Every OTHER Webflow tool, so the next rename cannot open the same gap: any tool of a server named webflow, and any
+// data_*_tool / data_*_builder of a server whose name is only an id. Such a call is judged on one question alone, "does
+// it publish?", and otherwise passes untouched (rule 7).
+const WEBFLOW_OTHER =
+  /^mcp__(?!.*__data_(?:cms|sites|pages|publish)(?:_read|_write)?_tool$)(?:.*webflow.*__\w+|.*__data_\w+_(?:tool|builder))$/i
 
 // ---------- rule 1: hand-written receipts -------------------------------
 
@@ -415,7 +423,7 @@ function writes(action: Json): { kind: 'create' | 'update'; collection: string; 
 }
 
 // Action names, from the Webflow MCP schemas of data_cms_tool, data_sites_tool and data_pages_tool (read
-// 2026-10-07 via ToolSearch select:...). Reads: get_*, list_*, query_* (query_pages_schema_markup).
+// 2026-10-07 via ToolSearch select:...; data_publish_tool and the _read / _write tools read 2026-12-25). Reads: get_*, list_*, query_* (query_pages_schema_markup).
 // Writes: create_/update_/delete_ (collections, fields, field groups, collection items, pages, branches),
 // unpublish_collection_items (reverts a LIVE item to draft), and the ones a create/update prefix misses:
 // bulk_update_pages, bulk_update_pages_schema_markup and merge_branch. The schemas list no `*_live` or
@@ -451,12 +459,40 @@ function publishKeys(input: unknown): string[] {
   return found
 }
 
+/**
+ * Rule 7 (bbm-work#3158): what makes a call to a Webflow tool outside WEBFLOW_TOOL a publish, or null. Either the tool's
+ * own name publishes, or one of its actions does. A read (`list_published_*`) is not a publish.
+ */
+export function unknownPublish(tool: string, input: unknown): string | null {
+  const name = tool.split('__').pop() ?? ''
+  if (/publish/i.test(name) && !/unpublish/i.test(name) && !READ_ACTION.test(name)) return name
+  const keys = publishKeys(input).filter(k => !READ_ACTION.test(k))
+  return keys.length ? keys.join(', ') : null
+}
+const unknownPublishDeny = (how: string): string =>
+  `publish-shaped call on a Webflow tool this guard does not know (${how}). Publishing is a human click in the Webflow Designer. ` +
+  'Webflow may have moved publishing again: add the tool to WEBFLOW_TOOL in claude-mods/refresh-run-guard/hooks/register.ts (bbm-work#3158).'
+
 const pillCount = (html: unknown): number =>
   typeof html === 'string' ? (html.match(/lc-deal-pill/g) ?? []).length : 0
 
 // ---------- rule 4: payload checks --------------------------------------
 
 type Verdict = { deny?: string; ask?: string }
+
+// The no-slug rule (webflow-cms Rule 1; bbm-work#3158). `.claude/hooks/webflow-no-slug-guard.py` enforces it only in
+// a session started inside bbm-infrastructure, and project threads are not, so it lives here too. No collection is
+// exempt: the Best Products Data exception (LC-1069) was withdrawn on 2026-09-21. A create is left alone because
+// Webflow requires a slug there. Static pages are covered as well: their slug is a live URL in the same way.
+const SLUG_WHY =
+  'Changing a live slug breaks every link to the old URL: inbound links, internal links and the go.livingcozy.com layer (webflow-cms Rule 1). ' +
+  'Slugs change only in the Webflow Designer. Remove `slug` and send the call again.'
+function pageSlugWrite(action: Json): boolean {
+  const one = action.update_page_settings
+  if (one && typeof one === 'object' && 'slug' in one) return true
+  const many = action.bulk_update_pages?.pages
+  return Array.isArray(many) && many.some(p => !!p && typeof p === 'object' && 'slug' in p)
+}
 
 // Pill loss mirrors markdown_to_webflow/pill_guard.py (LCH-302): per replaced body field, compare the live
 // count with the incoming one. That guard fetches the live item itself; a hook cannot, so the baseline is
@@ -467,7 +503,9 @@ function payloadVerdict(input: unknown, baseline: Record<string, number>, dead: 
   const deny: string[] = []
   const ask: string[] = []
   for (const action of actionsOf(input)) {
+    if (pageSlugWrite(action)) deny.push(`This page update carries a \`slug\`. ${SLUG_WHY}`)
     for (const w of writes(action)) {
+      if (w.kind === 'update' && 'slug' in w.fd) deny.push(`This item update carries a \`slug\`. ${SLUG_WHY}`)
       const onProducts = w.collection === PRODUCTS_COLLECTION
       if (onProducts && 'product-link' in w.fd) {
         const v = w.fd['product-link']
@@ -1103,6 +1141,15 @@ export const register: Register = on => {
     } catch {
       return bookkeepingFailed($, ran, 'Webflow')
     }
+  }).catch(($, e, next) =>
+    next.called ? { deny: say($, AFTER_FAIL) } : { deny: say($, 'the Webflow guard failed, so this call is refused rather than unchecked.') },
+  )
+
+  // Rule 7: a publish through a Webflow tool this guard does not know ----
+  on('tool.call', { tool: WEBFLOW_OTHER }, async ($, e: any, next) => {
+    const how = unknownPublish(String(e.tool ?? ''), e)
+    if (how) return { deny: say($, unknownPublishDeny(how)) }
+    return next(e)
   }).catch(($, e, next) =>
     next.called ? { deny: say($, AFTER_FAIL) } : { deny: say($, 'the Webflow guard failed, so this call is refused rather than unchecked.') },
   )

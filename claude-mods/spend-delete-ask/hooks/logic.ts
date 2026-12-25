@@ -82,6 +82,32 @@ export const DESTRUCTIVE_TOOLS: readonly string[] = [
   'mcp__Beehive__delete_podcast_episode',
 ]
 
+/**
+ * Webflow actions that ask, by ACTION and not by tool: the same tool also polls a restore's progress, which must stay
+ * silent (bbm-work#3158). A restore puts the whole site back to an old copy. Matched on any server, because the
+ * Webflow connector's name is an id in some environments.
+ */
+export const WEBFLOW_ACTIONS: Record<string, string> = {
+  restore_site_backup: 'puts the whole Webflow site back to an older copy and locks it until that finishes',
+}
+const WEBFLOW_SITE_TOOL = /^mcp__.*__data_site_\w+_tool$/
+
+/** The ask text for a Webflow call that carries one of WEBFLOW_ACTIONS, or undefined. */
+export function askForAction(tool: string, input: unknown): string | undefined {
+  if (!WEBFLOW_SITE_TOOL.test(tool)) return undefined
+  const o = input as any
+  for (const list of [o?.actions, o?.input?.actions]) {
+    for (const a of Array.isArray(list) ? list : []) {
+      for (const k of Object.keys(a ?? {})) {
+        if (Object.hasOwn(WEBFLOW_ACTIONS, k)) {
+          return `[mod:spend-delete-ask] ${tool} ${k} ${WEBFLOW_ACTIONS[k]}. Approve only if the operator asked for exactly this.`
+        }
+      }
+    }
+  }
+  return undefined
+}
+
 const MONEY = new Set(MONEY_TOOLS)
 const OUTBOUND = new Set(OUTBOUND_TOOLS)
 const DESTRUCTIVE = new Set(DESTRUCTIVE_TOOLS)

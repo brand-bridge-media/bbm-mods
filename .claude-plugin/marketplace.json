@@ -52,7 +52,7 @@
     {
       "name": "spend-delete-ask",
       "source": "./claude-mods/spend-delete-ask",
-      "description": "Asks the operator before any tool that moves money, spends a balance, sends an email or deletes something a session cannot restore (Roominate is governed by roominate-order-guard instead; Stripe, PayPal, QuickBooks, Mercury, link carts and orders, new Supabase projects and branches, Gmail sends, Airtable/Notion/Drive/GitHub/Cloudflare/Supabase deletes)."
+      "description": "Asks the operator before any tool that moves money, spends a balance, sends an email or deletes something a session cannot restore (Roominate is governed by roominate-order-guard instead; Stripe, PayPal, QuickBooks, Mercury, link carts and orders, new Supabase projects and branches, Gmail sends, Airtable/Notion/Drive/GitHub/Cloudflare/Supabase deletes, Webflow site restores)."
     },
     {
       "name": "no-browser-as-me",
