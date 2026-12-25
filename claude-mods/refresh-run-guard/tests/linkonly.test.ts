@@ -1,10 +1,8 @@
 import { test, expect } from 'claude-code/testing'
 
-// LC-2244: PR #4384 let run-state allow one link-only edit, but this mod still refused it through Supabase MCP
-// execute_sql, so the Refresh progress tracker kept a stale packet link. Exactly one statement shape is let through:
+// LC-2244: this mod refused a link-only edit through Supabase MCP execute_sql, so the Refresh progress tracker kept a stale packet link. Exactly one statement shape is let through:
 // UPDATE refresh_run_sections SET human_action = jsonb_set(human_action, '{requested,artifact_url}', <one http(s) URL
 // literal>) [, updated_at = now()] WHERE <one row pinned by id, or run_id AND section_key>. Everything else keeps being denied.
-// Twin of claude-mods/run-state/tests/linkonly.test.ts.
 
 const RUN = '5e706b07-1111-4222-8333-444455556666'
 const SEC = 'v2_s3_markup'

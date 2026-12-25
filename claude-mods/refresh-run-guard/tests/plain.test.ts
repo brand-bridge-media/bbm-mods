@@ -26,8 +26,8 @@ test('a quoted-terminator cat/tee heredoc that only writes the URL into a file i
     // Followed by the commands a test-writing session actually runs next.
     `cat > tests/x.test.ts <<'EOF'\n${URL_CALL}\nEOF\ngit add tests/x.test.ts`,
     `tee tests/x.test.ts <<'EOF'\n${URL_CALL}\nEOF\ngit add tests/x.test.ts`,
-    `cat > tests/x.test.ts <<'EOF'\n${URL_CALL}\nEOF\nclaude plugin test run-state 2>&1`,
-    `cat > tests/x.test.ts <<'EOF'\n${URL_CALL}\nEOF\nclaude plugin validate claude-mods/run-state`,
+    `cat > tests/x.test.ts <<'EOF'\n${URL_CALL}\nEOF\nclaude plugin test session-close 2>&1`,
+    `cat > tests/x.test.ts <<'EOF'\n${URL_CALL}\nEOF\nclaude plugin validate claude-mods/session-close`,
     `cat > f <<'EOF'\n${URL_CALL}\nEOF\ngit status\ngit diff\nls -la\ngrep -c publish f\nwc -l f`,
     // A markdown heading, a backslash or a backtick INSIDE the body is just data.
     `cat > notes.md <<'EOF'\n# Title\n${URL_CALL}\n\\ \`tick\` $(x)\nEOF`,

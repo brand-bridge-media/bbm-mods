@@ -164,8 +164,7 @@ export function isDraftFindingsMerge(query: unknown): boolean {
 
 // ---------- rule 1 exception: the link-only tracker edit (LC-2244) -------
 //
-// Twin of `isLinkOnlyEdit` in claude-mods/run-state/hooks/logic.ts (PR #4384); a mod cannot import another mod, so the
-// matching logic is copied and the two must stay identical. Repointing a barrier's packet link
+// From PR #4384. Repointing a barrier's packet link
 // (`human_action.requested.artifact_url`) is not a receipt: the Refresh progress tracker reads it and the operator clicks it.
 // Exactly ONE statement of this shape is let through, judged on the WHOLE query (anchored, so no second statement, comment
 // or CTE rides along):

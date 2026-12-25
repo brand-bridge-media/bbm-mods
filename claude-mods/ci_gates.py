@@ -7,12 +7,15 @@ never been seen red is not verified (guardrail-design).
 
   ci_gates.py listed <marketplace.json> <mod>    exit 0 iff plugins[].source == ./claude-mods/<mod>
   ci_gates.py summary <test-output-file> <rc>     prints pass count iff one clean summary, exit 0
-  ci_gates.py parity <fileA> <fileB>              exit 0 iff both carry the same non-empty PLAIN-COMMAND block
   ci_gates.py --selftest
 """
+import contextlib
+import io
 import json
+import os
 import re
 import sys
+import tempfile
 
 
 def is_listed(marketplace_text: str, mod: str) -> bool:
@@ -41,35 +44,6 @@ def clean_pass_count(out: str, rc: int):
     return p
 
 
-PLAIN_BEGIN = "// PLAIN-COMMAND-BEGIN"
-PLAIN_END = "// PLAIN-COMMAND-END"
-
-
-def plain_block(text: str):
-    """The text between the PLAIN-COMMAND markers, or None unless there is exactly one well-formed,
-    non-trivial block. run-state and refresh-run-guard each carry a copy of the plain-command test
-    (a mod cannot import a sibling), so a fix in one must reach the other."""
-    if text.count(PLAIN_BEGIN) != 1 or text.count(PLAIN_END) != 1:
-        return None
-    a = text.index(PLAIN_BEGIN)
-    b = text.index(PLAIN_END)
-    if b < a:
-        return None
-    body = text[text.index("\n", a) + 1 : b] if "\n" in text[a:b] else ""
-    if sum(1 for ln in body.splitlines() if ln.strip()) < 20:
-        return None
-    return body
-
-
-def plain_parity(a: str, b: str) -> bool:
-    ba, bb = plain_block(a), plain_block(b)
-    return ba is not None and ba == bb
-
-
-def _demo() -> str:
-    return PLAIN_BEGIN + "\n" + "".join(f"line {i}\n" for i in range(25)) + PLAIN_END + "\n"
-
-
 def selftest() -> int:
     good = " 6 pass\n 0 fail\nRan 6 tests across 2 files. [0.5s]\n"
     cases = [
@@ -90,15 +64,18 @@ def selftest() -> int:
         ("garbage json", is_listed("not json", "a"), False),
         ("plugins not a list", is_listed('{"plugins":{"source":"./claude-mods/a"}}', "a"), False),
         ("empty plugins", is_listed('{"plugins":[]}', "a"), False),
-        ("parity: identical blocks", plain_parity(_demo(), _demo()), True),
-        ("parity: one character differs", plain_parity(_demo(), _demo().replace("line 3", "line X")), False),
-        ("parity: outside text may differ", plain_parity("a\n" + _demo(), "b\n" + _demo() + "c"), True),
-        ("parity: markers missing", plain_parity(_demo(), "no markers at all"), False),
-        ("parity: both missing is not parity", plain_parity("x", "x"), False),
-        ("parity: empty block is not parity", plain_parity(PLAIN_BEGIN + "\n" + PLAIN_END, PLAIN_BEGIN + "\n" + PLAIN_END), False),
-        ("parity: two begin markers", plain_parity(_demo() + _demo(), _demo() + _demo()), False),
-        ("parity: end before begin", plain_parity(PLAIN_END + "\n" + PLAIN_BEGIN, PLAIN_END + "\n" + PLAIN_BEGIN), False),
+        ("plugins a number", is_listed('{"plugins":5}', "a"), False),
     ]
+    # The command line CI calls: the exit code is the verdict.
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+        market, clean, broken = (os.path.join(d, n) for n in ("m.json", "clean", "broken"))
+        for path, text in ((market, '{"plugins":[{"source":"./claude-mods/a"}]}'), (clean, good), (broken, good + " 1 fail\n")):
+            with open(path, "w") as fh:
+                fh.write(text)
+        cases += [("cli " + " ".join(os.path.basename(a) for a in args), main(["ci_gates.py", *args]), want) for args, want in (
+            (["listed", market, "a"], 0), (["listed", market, "b"], 1), (["listed", market], 2),
+            (["summary", clean, "0"], 0), (["summary", clean, "1"], 1), (["summary", broken, "0"], 1),
+            (["summary", clean], 2), (["nothing", clean, "0"], 2), ([], 2))]
     bad = [c for c in cases if c[1] != c[2]]
     for name, got, want in bad:
         print(f"FAIL {name}: got {got!r}, want {want!r}")
@@ -118,11 +95,9 @@ def main(argv) -> int:
             return 1
         print(n)
         return 0
-    if len(argv) == 4 and argv[1] == "parity":
-        return 0 if plain_parity(open(argv[2]).read(), open(argv[3]).read()) else 1
     print(__doc__)
     return 2
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # not killable from inside: a selftest that never runs prints no count line, and CI needs one
     sys.exit(main(sys.argv))

@@ -1,13 +1,7 @@
-// A COPY of run-state's "plain command" test (claude-mods/run-state/hooks/logic.ts, LC-1711/LC-1735):
-// the same code in a plugin of its own, because a mod loads from its own folder and cannot import a
-// sibling's (nor can a test). The CI gate `ci_gates.py parity` compares the block between the markers
-// below in both files and fails the PR if they differ, so a fix made in one cannot silently miss the other.
-//
-// What it is for here (LC-1734): a heredoc BODY that cat/tee writes to a file is data, so a test file
+// The "plain command" test (LC-1711/LC-1735). What it is for (LC-1734): a heredoc BODY that cat/tee writes to a file is data, so a test file
 // that merely quotes the Webflow publish URL must not read as a publish attempt. Everything else about
 // the command, and every command that is not plain, is judged exactly as before.
 
-// PLAIN-COMMAND-BEGIN (keep identical in run-state/hooks/logic.ts and refresh-run-guard/hooks/plain.ts; ci_gates.py parity enforces it)
 // ---------------------------------------------------------------- what counts as "plain"
 //
 // Things are exempt from the receipt guard (LC-1711): a --help / --dry-run / --selftest run of the
@@ -101,4 +95,3 @@ export function plainView(command: string): { text: string; plain: boolean } {
   const dropped = dropHeredocBodies(command, scan)
   return { text: dropped, plain: looksPlain(dropped, scan) }
 }
-// PLAIN-COMMAND-END
