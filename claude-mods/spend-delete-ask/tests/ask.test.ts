@@ -1,6 +1,6 @@
 import { test, expect } from 'claude-code/testing'
 
-import { askFor, askForAction, DESTRUCTIVE_TOOLS, MONEY_TOOLS } from '../hooks/logic'
+import { askFor, askForAction, askForArgument, DESTRUCTIVE_TOOLS, MONEY_TOOLS } from '../hooks/logic'
 
 test('money tools and every Stripe tool ask, naming money', () => {
   for (const t of [...MONEY_TOOLS, 'mcp__Stripe__create_refund']) expect(askFor(t)).toMatch(/^\[mod:spend-delete-ask\] .*moves money/)
@@ -21,6 +21,7 @@ for (const [tool, says] of [
   ['mcp__Mercury__requestTransferMoney', 'move money between two of the company bank accounts'],
   ['mcp__Insert_Link__create_order', 'orders the paid links in the cart'],
   ['mcp__Insert_Link__confirm', 'pays for a link order from the Insert.Link balance'],
+  ['mcp__Insert_Link__accept', 'changes a publisher proposed to a paid link order'],
   ['mcp__Supabase__create_project', 'new Supabase project'],
   ['mcp__Supabase__create_branch', 'billed by the hour'],
   ['mcp__Supabase_Muni__create_branch', 'billed by the hour'],
@@ -44,7 +45,7 @@ test('reads, drafts, labels and cart details of the same services stay silent (W
     Mercury: ['getAccounts', 'listTransactions', 'getSendMoneyApprovalRequest', 'listSendMoneyApprovalRequests',
       'getTransferMoneyApprovalRequest', 'getRecipients', 'createBudget', 'setTransactionCategory'],
     Insert_Link: ['get_cart', 'get_order', 'list_orders', 'search_guest_posts', 'domain_lookup', 'prepare_guest_post_for_order',
-      'prepare_link_insertion_for_order', 'accept', 'decline'],
+      'prepare_link_insertion_for_order', 'decline'],
     Gmail: ['search_threads', 'get_thread', 'get_message', 'list_drafts', 'create_draft', 'update_draft', 'delete_draft',
       'create_label', 'label_message', 'unlabel_thread', 'update_message_labels', 'trash_message'],
     Supabase: ['list_projects', 'get_project', 'list_branches', 'apply_migration', 'restore_project'],
@@ -109,4 +110,47 @@ test('restoring a Webflow backup asks, polling the restore does not', async ($: 
   expect(toasts.length).toBe(0)
   await $.tool.call({ tool: RESTORE, ...restore }).catch(() => undefined)
   expect(toasts[0]).toContain('restore_site_backup')
+})
+
+// bbm-work#3159: tools that bill or publish on some calls only, so the arguments decide.
+const JOBS = 'mcp__Hugging_Face__hf_jobs'
+const SANDBOX = 'mcp__Hugging_Face__hf_sandbox'
+const SITE = 'mcp__Beehive__publish_site'
+const POST = 'mcp__Beehive__schedule_post'
+
+test('starting a Hugging Face computer asks; reading or stopping one does not', () => {
+  for (const operation of ['run', 'uv']) {
+    expect(askForArgument(JOBS, { operation, args: {} })).toMatch(/^\[mod:spend-delete-ask\] .*billed for as long as it runs\. Approve/)
+  }
+  for (const operation of ['scheduled run', 'scheduled uv', 'scheduled resume']) {
+    expect(askForArgument(JOBS, { operation })).toContain('again on every scheduled run')
+  }
+  for (const operation of ['ps', 'logs', 'inspect', 'cancel', 'update-labels', 'scheduled ps', 'scheduled delete', 'scheduled suspend']) {
+    expect(askForArgument(JOBS, { operation, args: {} })).toBeUndefined()
+  }
+  for (const quiet of [{}, null, { operation: 'run', args: { help: true } }]) expect(askForArgument(JOBS, quiet)).toBeUndefined()
+  expect(askForArgument(SANDBOX, { cmd: 'create', args: [] })).toContain('billed')
+  for (const cmd of ['status', 'terminate', 'ps', 'kill']) expect(askForArgument(SANDBOX, { cmd, args: ['h'] })).toBeUndefined()
+})
+
+test('a newsletter send and a newsletter site publish ask; a cancel and a dry run do not', () => {
+  expect(askForArgument(POST, { post_id: 'p', scheduled_at: 't' })).toContain('go out to subscribers')
+  expect(askForArgument(POST, { action: 'schedule' })).toContain('go out to subscribers')
+  expect(askForArgument(POST, { input: { action: 'schedule' } })).toContain('go out to subscribers')
+  expect(askForArgument(POST, { action: 'cancel' })).toBeUndefined()
+  expect(askForArgument(POST, { input: { action: 'cancel' } })).toBeUndefined()
+  expect(askForArgument(SITE, { site_id: 's' })).toContain('live for every visitor')
+  expect(askForArgument(SITE, { site_id: 's', dry_run: false })).toContain('live for every visitor')
+  expect(askForArgument(SITE, { site_id: 's', dry_run: true })).toBeUndefined()
+  for (const t of ['mcp__Beehive__get_site', 'mcp__Beehive__edit_post', 'toString']) expect(askForArgument(t, {})).toBeUndefined()
+})
+
+test('the argument rules are wired: a newsletter send is toasted, its cancel is not', async ($: any, on: any) => {
+  const toasts: string[] = []
+  on('ui.toast', (_$: any, e: any) => { toasts.push(e.text); return { value: undefined } as any })
+  on('tool.call', () => ({ result: 'ok', text: 'ok' }) as any)
+  await $.tool.call({ tool: POST, action: 'cancel', post_id: 'p' })
+  expect(toasts.length).toBe(0)
+  await $.tool.call({ tool: POST, post_id: 'p', scheduled_at: 't' }).catch(() => undefined)
+  expect(toasts[0]).toContain('go out to subscribers')
 })

@@ -34,6 +34,7 @@ export const MONEY_TOOLS: readonly string[] = [
   'mcp__Mercury__requestTransferMoney',
   'mcp__Insert_Link__create_order',
   'mcp__Insert_Link__confirm',
+  'mcp__Insert_Link__accept',
   'mcp__Supabase__create_project',
   'mcp__Supabase__create_branch',
   'mcp__Supabase_Muni__create_branch',
@@ -45,6 +46,7 @@ const SPENDS: Record<string, string> = {
   'mcp__Mercury__requestTransferMoney': 'it asks Mercury to move money between two of the company bank accounts',
   'mcp__Insert_Link__create_order': 'it orders the paid links in the cart',
   'mcp__Insert_Link__confirm': 'it pays for a link order from the Insert.Link balance',
+  'mcp__Insert_Link__accept': 'it accepts the changes a publisher proposed to a paid link order, so the paid work goes on',
   'mcp__Supabase__create_project': 'it opens a new Supabase project, which can add to the monthly bill',
   'mcp__Supabase__create_branch': 'it starts a second copy of the database, billed by the hour while it exists',
   'mcp__Supabase_Muni__create_branch': 'it starts a second copy of the database, billed by the hour while it exists',
@@ -64,8 +66,6 @@ export const DESTRUCTIVE_TOOLS: readonly string[] = [
   'mcp__Airtable__delete_automation',
   'mcp__Airtable__delete_interface',
   'mcp__Airtable__delete_page',
-  'mcp__Notion__notion-delete-pages',
-  'mcp__Notion__notion-delete-databases',
   'mcp__Google_Drive__trash_file',
   'mcp__GitHub_Custom__delete_repository',
   'mcp__GitHub_Custom__delete_file',
@@ -106,6 +106,32 @@ export function askForAction(tool: string, input: unknown): string | undefined {
     }
   }
   return undefined
+}
+
+/**
+ * Tools where only some calls matter, judged by their arguments (bbm-work#3159): the same tool also lists, reads logs or
+ * cancels, and those must stay silent. Each returns what a yes does, or undefined for a call that does not ask.
+ */
+const HF_STARTS = new Set(['run', 'uv', 'scheduled run', 'scheduled uv', 'scheduled resume'])
+export const BY_ARGUMENT: Record<string, (o: any) => string | undefined> = {
+  // Billed by the minute on the account's card. `args.help` only prints the usage text.
+  mcp__Hugging_Face__hf_jobs: o => HF_STARTS.has(String(o?.operation ?? '')) && o?.args?.help !== true
+    ? `starts a computer at Hugging Face that is billed for as long as it runs${String(o.operation).startsWith('scheduled') ? ', again on every scheduled run' : ''}`
+    : undefined,
+  mcp__Hugging_Face__hf_sandbox: o => o?.cmd === 'create'
+    ? 'starts a computer at Hugging Face that is billed for as long as it runs' : undefined,
+  mcp__Beehive__publish_site: o => o?.dry_run === true ? undefined : 'puts the newsletter website draft live for every visitor',
+  // `schedule` is the default when no action is given.
+  mcp__Beehive__schedule_post: o => o?.action === 'cancel' ? undefined
+    : 'books a newsletter to go out to subscribers, and a sent email cannot be taken back',
+}
+
+/** The ask text for a call BY_ARGUMENT names, or undefined. Arguments sit on the event itself or under `input`. */
+export function askForArgument(tool: string, input: unknown): string | undefined {
+  if (!Object.hasOwn(BY_ARGUMENT, tool)) return undefined
+  const o = input as any
+  const what = BY_ARGUMENT[tool]!(o?.input && typeof o.input === 'object' ? o.input : o)
+  return what && `[mod:spend-delete-ask] ${tool} ${what}. Approve only if the operator asked for exactly this.`
 }
 
 const MONEY = new Set(MONEY_TOOLS)
