@@ -1,8 +1,10 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { CatalogCtx, CatalogSeen, PassAEntry } from '../types'
+import type { CatalogCtx, CatalogSeen, PassAEntry, ReviewSeen } from '../types'
 import { plainView } from './plain'
+import { AUDIT_RUNS_ARGV, REVIEWS_COLLECTION, REVIEW_NEXT, describeReviews, judgeReviews, parseRuns, reviewAsk } from './review_publish'
+import type { ReviewReceipt } from './review_publish'
 
 // refresh-run-guard (LC-1712, epic LC-1074).
 // Why it exists: the refresh pipeline's proof (receipts, Pass A) can be
@@ -259,6 +261,8 @@ const PUBLISH_MARKER =
 const WEBFLOW_PUBLISH_URL = /webflow[^\n]*\/publish\b/i
 // Shells, runtimes and runners. `gh`, `git`, `echo` and friends are deliberately absent.
 const EXECUTOR = /\b(?:curl|wget|httpie|python[0-9.]*|node|deno|bun|npx|npm|pnpm|yarn|make|just|perl|ruby|php|wrangler|bash|sh|zsh|dash|source|exec|eval|xargs)\b|(?<![\w:/.-])http(?=\s)/i
+// `"$(curl ...)"` runs although it sits inside quotes, which the EXECUTOR scan drops (found by the bbm-work#3175 tests).
+const SUBSTITUTED = /\$\(\s*(?:curl|wget|httpie|python[0-9.]*|node|deno|bun|npx|perl|ruby|php|bash|sh|zsh|dash|exec|eval)\b/
 // A command whose first word is a variable or a path runs something we cannot name (`$CMD ...`, `./x.sh`).
 const COMMAND_POSITION = /^\s*(?:\w+=\S+\s+)*(?:\$\{?\w+|\.{0,2}\/\S+|~\/\S+)/
 // A script NAMED for a Webflow publish is judged by its name, since its body cannot be read from here.
@@ -305,6 +309,8 @@ const BENIGN_STEP = [
   /^git\s+(?:add|status|diff)(?:\s|$)/,
   /^(?:ls|grep|wc)(?:\s|$)/,
   /^claude\s+plugin\s+(?:test|validate)(?:\s|$)/,
+  // Filing or commenting on an issue or PR (bbm-work#3175): `gh api` sends the text and runs none of it. No redirect.
+  /^gh\s+api\s+(?:(?:-X|--method)\s+\w+\s+)?["']?\/?repos\/[\w.-]+\/[\w.-]+\/(?:issues|pulls)\b[^>]*$/,
 ]
 // A cat/tee heredoc write whose TARGET could change what a later benign git command runs (a hook, a config
 // `fsmonitor` / `diff.external` / `filter` / `textconv`, `.gitattributes`): any path with a `.git...` component,
@@ -343,6 +349,20 @@ const withoutComments = (text: string): string => text.replace(/(^|[\s;&|(])#[^\
 
 const outsideQuotes = (s: string): string => s.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, '""')
 
+// `"$(cat <<'EOF' ... EOF\n)"` is a quoted argument whose text is the body, letter for letter: the usual way to pass an
+// issue's text. Each one becomes a plain word, but only when everything before it is plain with its quotes closed:
+// otherwise its opening quote may be a closing one and the "body" may be code. Used for the exemption below alone.
+const BODY_ARG = /"\$\(cat <<'([A-Za-z_]\w*)'\n(?:[\s\S]*?\n)?\1\n\s*\)"/
+function quotedBodiesAsText(command: string): string {
+  let out = command
+  for (let n = 0; n < 20; n++) {
+    const m = BODY_ARG.exec(out)
+    if (!m || !plainView(out.slice(0, m.index)).plain) return out
+    out = `${out.slice(0, m.index)}"BODY"${out.slice(m.index + m[0].length)}`
+  }
+  return out
+}
+
 export function bashPublishViolation(command: unknown): string | null {
   if (typeof command !== 'string') return 'command was not a string, so it could not be checked'
   if (command.trim() === '') return 'command was empty, so there was nothing to check'
@@ -351,7 +371,7 @@ export function bashPublishViolation(command: unknown): string | null {
   // publish URL), not something the shell runs, so it is not judged (LC-1734) - but only when every other
   // step is on the short benign allow-list above (a later step could run the file the heredoc wrote).
   // A command that is not plain is judged whole, exactly as before.
-  const view = plainView(command)
+  const view = plainView(quotedBodiesAsText(command))
   // The exemption: judge ONLY the body-dropped text. Otherwise judge the raw command AND the command with every
   // heredoc body cut out, and deny if either does (the first can be blinded by a quote inside a body, the second
   // by a quote the cut leaves unpaired; together they close each other's gap).
@@ -370,7 +390,7 @@ function judgeText(judgedText: string): string | null {
     seg => !(READ_ONLY_FIRST.test(seg) && !EXECUTOR.test(outsideQuotes(seg).replace(READ_ONLY_FIRST, ''))),
   )
   const rest = kept.join('\n')
-  const runs = kept.some(seg => EXECUTOR.test(outsideQuotes(seg)) || COMMAND_POSITION.test(seg))
+  const runs = kept.some(seg => EXECUTOR.test(outsideQuotes(seg)) || COMMAND_POSITION.test(seg) || SUBSTITUTED.test(seg))
   if (!runs) return null
   const withoutGate = rest.split(/\s+/).filter(tok => !GATE_SCRIPT.test(tok)).join(' ')
   if (PUBLISH_MARKER.test(rest) || WEBFLOW_PUBLISH_URL.test(rest) || PUBLISH_SCRIPT_NAME.test(withoutGate)) {
@@ -709,12 +729,21 @@ function rowsById(text: string, ids: string[], at: number): Record<string, Catal
 
 export type CatalogItem = { collection: string; id: string }
 
+// Rule 8 (bbm-work#3175): what this session read of each review, cleared by any Webflow write like catalogSeen.
+const reviewSeen = atom({ plugin: 'refresh-run-guard', key: 'reviewSeen' } as const, {} as Record<string, ReviewSeen>)
+const REVIEW_COLLECTIONS: Record<string, string> = { [REVIEWS_COLLECTION]: 'Reviews' }
+
+export const catalogPublishItems = (input: unknown): CatalogItem[] | null => publishItemsOf(input, CATALOG_COLLECTIONS)
+export const reviewPublishItems = (input: unknown): CatalogItem[] | null => publishItemsOf(input, REVIEW_COLLECTIONS)
+const touchesReviews = (input: unknown): boolean =>
+  actionsOf(input).some(a => a.publish_collection_items?.collection_id === REVIEWS_COLLECTION)
+
 /**
- * The items of a publish this rule may consider, or null when the call is not exactly that shape: every
- * action is `publish_collection_items` (plus `label`) on Products or Brands, with `request.itemIds` or
+ * The items of a publish a rule may consider, or null when the call is not exactly that shape: every
+ * action is `publish_collection_items` (plus `label`) on one of `collections`, with `request.itemIds` or
  * `request.items[].id` (no cmsLocaleIds, no other keys), at most 100 distinct ids.
  */
-export function catalogPublishItems(input: unknown): CatalogItem[] | null {
+function publishItemsOf(input: unknown, collections: Record<string, string>): CatalogItem[] | null {
   const actions = actionsOf(input)
   if (!actions.length) return null
   const items: CatalogItem[] = []
@@ -725,7 +754,7 @@ export function catalogPublishItems(input: unknown): CatalogItem[] | null {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return null
     if (Object.keys(body).some(k => k !== 'collection_id' && k !== 'request')) return null
     const collection = body.collection_id
-    if (typeof collection !== 'string' || !(collection in CATALOG_COLLECTIONS)) return null
+    if (typeof collection !== 'string' || !(collection in collections)) return null
     const req = body.request
     if (!req || typeof req !== 'object' || Array.isArray(req)) return null
     const reqKeys = Object.keys(req)
@@ -774,27 +803,29 @@ export function catalogNearMiss(input: unknown): string | null {
   return 'does not send plain item ids (request.itemIds, or request.items with only an id each; no locales, no other keys, 1 to 100 ids of 24 hex characters)'
 }
 
-/** A single-action staged read of a catalog collection in the primary locale: the only read recorded. */
+/** A single-action staged read of a catalog or review collection in the primary locale: the only read recorded. */
 function catalogRead(input: unknown): string | null {
   const actions = actionsOf(input)
   if (actions.length !== 1) return null
   const body = actions[0]?.list_collection_items
   if (!body || typeof body !== 'object') return null
   const collection = body.collection_id
-  if (typeof collection !== 'string' || !(collection in CATALOG_COLLECTIONS)) return null
+  if (typeof collection !== 'string' || !(collection in CATALOG_COLLECTIONS || collection in REVIEW_COLLECTIONS)) return null
   const req = body.request
   if (req && typeof req === 'object' && ('cmsLocaleId' in req || 'allCmsLocales' in req)) return null
   return collection
 }
 
-function catalogItemsIn(text: string | undefined): { id: string; fieldData: Json; isArchived: boolean }[] {
-  const out: { id: string; fieldData: Json; isArchived: boolean }[] = []
+type StagedItem = { id: string; fieldData: Json; isArchived: boolean; isDraft: boolean; lastUpdated: string }
+function catalogItemsIn(text: string | undefined): StagedItem[] {
+  const out: StagedItem[] = []
   const walk = (v: unknown, depth: number): void => {
     if (!v || typeof v !== 'object' || depth > 8) return
     if (Array.isArray(v)) return void v.forEach(x => walk(x, depth + 1))
     const o = v as Json
     if (typeof o.id === 'string' && WEBFLOW_ID.test(o.id) && o.fieldData && typeof o.fieldData === 'object' && !Array.isArray(o.fieldData)) {
-      out.push({ id: o.id, fieldData: o.fieldData, isArchived: o.isArchived === true })
+      // Anything but a stated `isDraft: false` reads as a draft: rule 8 never passes on a missing flag.
+      out.push({ id: o.id, fieldData: o.fieldData, isArchived: o.isArchived === true, isDraft: o.isDraft !== false, lastUpdated: String(o.lastUpdated ?? '') })
       return
     }
     for (const x of Object.values(o)) walk(x, depth + 1)
@@ -960,6 +991,15 @@ async function catalogCheck($: any, items: CatalogItem[]): Promise<{ allow: bool
   }
 }
 
+// Rule 8: one receipt per review. A GitHub read that fails or throws leaves `runs` null, which refuses.
+async function reviewCheck($: any, items: CatalogItem[]): Promise<ReviewReceipt[]> {
+  let runs = null
+  try {
+    runs = parseRuns(await $.process.run(AUDIT_RUNS_ARGV, { timeoutMs: 20_000 }))
+  } catch { /* NOT CHECKED */ }
+  return judgeReviews(items.map(i => i.id), await read($, reviewSeen), runs, await $.clock.now())
+}
+
 export const register: Register = on => {
   // Rule 1 ------------------------------------------------------------
   on('tool.call', { tool: SQL_TOOL }, async ($, e: any, next) => {
@@ -1084,6 +1124,20 @@ export const register: Register = on => {
         ],
       }
     }
+    const reviews = keys.length ? reviewPublishItems(e) : null
+    if (reviews) {
+      // Rule 8: the audit is judged here; the operator is asked in tool.check below, which runs inside next(e).
+      const receipts = await reviewCheck($, reviews)
+      if (!receipts.every(r => r.verdict === 'PASS')) {
+        return { deny: say($, `Review publish refused; every review needs PASS. Receipts: ${describeReviews(receipts)}. ${REVIEW_NEXT}`) }
+      }
+      const ranRev: any = await next(e)
+      if (ranRev.deny !== undefined) return ranRev
+      const note = `Review publish allowed by the operator (bbm-work#3175). Receipts: ${describeReviews(receipts)}. ` +
+        'Check publishedItemIds against the ids sent, then run run-review-audit.yml with target live before reporting it done.'
+      return { ...ranRev, context: [...(ranRev.context ?? []), say($, note)] }
+    }
+    if (keys.length && touchesReviews(e)) return { deny: say($, `a review publish must be a call of its own with plain item ids. ${REVIEW_NEXT}`) }
     if (keys.length) {
       const miss = catalogNearMiss(e)
       if (miss) return { deny: say($, nearMissDeny(keys, miss)) }
@@ -1121,6 +1175,7 @@ export const register: Register = on => {
         if (Object.keys(written).length) await update($, pills, m => ({ ...m, ...written }))
         // Rule 5: any Webflow write may have changed a staged catalog item, so every staged read is void.
         await update($, catalogSeen, () => ({}))
+        await update($, reviewSeen, () => ({}))
         await paintStatus($)
       } else {
         const seen: Record<string, number> = {}
@@ -1130,10 +1185,16 @@ export const register: Register = on => {
         if (collection) {
           const at = await $.clock.now()
           const got: Record<string, CatalogSeen> = {}
+          const revs: Record<string, ReviewSeen> = {}
           for (const it of catalogItemsIn(ran.text)) {
+            if (collection in REVIEW_COLLECTIONS) {
+              revs[it.id] = { slug: String(it.fieldData.slug ?? ''), lastUpdated: it.lastUpdated, isArchived: it.isArchived, isDraft: it.isDraft, readAt: at }
+              continue
+            }
             got[it.id] = { collection, fieldData: it.fieldData, isArchived: it.isArchived, readAt: at }
           }
           if (Object.keys(got).length) await update($, catalogSeen, m => cap({ ...m, ...got }))
+          if (Object.keys(revs).length) await update($, reviewSeen, m => cap({ ...m, ...revs }))
         }
       }
       return ran
@@ -1165,6 +1226,13 @@ export const register: Register = on => {
     const keys = publishKeys(e.input)
     // Rule 5: a Products / Brands publish is judged in tool.call, where the readiness check runs.
     if (keys.length && catalogPublishItems(e.input)) return next(e)
+    // Rule 8: tool.call has already judged the audit; the operator's yes is this ask. A refusal beneath stands.
+    const reviews = keys.length ? reviewPublishItems(e.input) : null
+    if (reviews) {
+      const beneath: any = await next(e)
+      if (beneath?.decision === 'deny') return beneath
+      return { decision: 'ask', reason: say($, reviewAsk(reviews.map(i => i.id), await read($, reviewSeen))) }
+    }
     // Rule 6: a staging-subdomain-only site publish (LC-2751).
     if (keys.length && stagingPublishOnly(e.input)) return next(e)
     if (keys.length) {

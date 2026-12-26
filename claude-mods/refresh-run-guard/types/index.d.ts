@@ -24,6 +24,17 @@ export type CatalogCtx = {
   readAt: number
 }
 
+/** A review as this session last read it from Webflow (rule 8, bbm-work#3175). */
+export type ReviewSeen = {
+  slug: string
+  /** Webflow's own last-edit time */
+  lastUpdated: string
+  isArchived: boolean
+  isDraft: boolean
+  /** ms epoch of the read */
+  readAt: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'refresh-run-guard': {
@@ -36,6 +47,8 @@ declare module 'claude-code' {
       catalogCtx: Record<string, CatalogCtx>
       /** Webflow item id -> its canonical dead-link read row (LCH-370) */
       deadLinks: Record<string, CatalogCtx>
+      /** Webflow item id -> a review's slug and last edit as this session read them, cleared by any Webflow write (bbm-work#3175) */
+      reviewSeen: Record<string, ReviewSeen>
     }
   }
 }
