@@ -741,7 +741,7 @@ def run(m) -> int:
         check("gh: -f body is raw text", parse_gh_pr("gh api repos/o/r/pulls -f head=b -f body=@x", td)["fields"]["body"], "@x")
         check("gh: --field= form and --method", parse_gh_pr("gh api --method POST /repos/o/r/pulls --field head=b", td)["kind"], "create")
         check("gh: ready_for_review parsed", parse_gh_pr("cd x && gh api -X POST repos/o/r/pulls/12/ccr/ready_for_review -q .draft", td),
-              {"kind": "ready", "owner": "o", "repo": "r", "number": "12", "fields": {}})
+              {"kind": "ready", "owner": "o", "repo": "r", "number": "12", "fields": {}, "unseen": False})
         check("gh: a GET of a PR is not gated", parse_gh_pr("gh api repos/o/r/pulls/12", td), None)
         check("gh: a GET list is not gated", parse_gh_pr("gh api 'repos/o/r/pulls?state=open'", td), None)
         check("gh: PATCH of a PR body is not a create", parse_gh_pr("gh api -X PATCH repos/o/r/pulls/12 -F body=@b.md", td), None)
@@ -763,25 +763,34 @@ def run(m) -> int:
         check("gh payload: create becomes the MCP shape", (bp["tool_input"]["head"], bp["tool_input"]["base"], bp["body_unreadable"]),
               ("lc1-x", "main", False))
         check("gh payload: a draft create is not gated", gh_payload({"tool_name": "Bash", "cwd": td, "tool_input":
-              {"command": "gh api repos/o/r/pulls -f head=b -F draft=true"}}), None)
+              {"command": "gh api repos/o/r/pulls -f head=b -F draft=true"}}), {"draft": True})
         check("gh payload: an unrelated command", gh_payload({"tool_name": "Bash", "tool_input": {"command": "ls"}}), None)
 
         def ghrun(argv):
             if argv[-1].endswith("/files?per_page=100"):
                 return 0, json.dumps([{"filename": ".github/workflows/deploy.yml", "status": "modified", "patch": "@@\n+x"}])
-            return 0, json.dumps({"head": {"ref": "lc1-x"}, "title": "LC-1 x", "body": "no line"})
+            if argv[0] == "gh":
+                return 0, json.dumps({"head": {"ref": "lc1-x"}, "title": "LC-1 x", "body": "no line"})
+            if "rev-parse" in argv:  # the ready path reads what the PR changes from the local clone, like a create
+                return 0, "/c\n"
+            if "get-url" in argv:
+                return 0, "https://github.com/o/r.git\n"
+            if "--name-status" in argv:
+                return 0, "M\t.github/workflows/deploy.yml\n"
+            return 0, ""
         rp = gh_payload({"tool_name": "Bash", "cwd": td, "tool_input": {"command": "gh api -X POST repos/o/r/pulls/5/ccr/ready_for_review"}}, run=ghrun)
-        check("gh payload: ready reads the PR and its files", (rp["tool_input"]["head"], rp["tool_input"]["body"], len(rp["pr_files"])),
-              ("lc1-x", "no line", 1))
+        check("gh payload: ready reads the PR, not GitHub's file list (board 1596: that list has no before/after text)",
+              (rp["tool_input"]["head"], rp["tool_input"]["base"], rp["tool_input"]["body"], "pr_files" in rp), ("lc1-x", "main", "no line", False))
         check("gh payload: ready, unreadable PR", gh_payload({"tool_name": "Bash", "cwd": td, "tool_input":
               {"command": "gh api -X POST repos/o/r/pulls/5/ccr/ready_for_review"}}, run=lambda a: (1, ""))["unreadable"], True)
         check("gh payload: ready, junk JSON", gh_payload({"tool_name": "Bash", "cwd": td, "tool_input":
               {"command": "gh api -X POST repos/o/r/pulls/5/ccr/ready_for_review"}}, run=lambda a: (0, "<html>"))["unreadable"], True)
-        ready_out = decide(rp, changed_files(rp, repo_rules(rules, "o", "r")), rules)
+        ready_out = decide(rp, changed_files(rp, repo_rules(rules, "o", "r"), run=ghrun), rules)
         check("gh ready: a gated PR with no review line is denied in enforce mode",
               ready_out["hookSpecificOutput"].get("permissionDecision"), "deny")
         bash = {"tool_name": "Bash", "cwd": td, "tool_input": {"command": "gh api -X POST repos/o/r/pulls/5/ccr/ready_for_review"}}
-        bo = bash_decide(bash, rules, run=ghrun)["hookSpecificOutput"]
+        shadow = dict(rules, bash_mode="shadow", bash_shadow_until="2099-01-01")  # not the live mode: back-out is one line
+        bo = bash_decide(bash, shadow, run=ghrun)["hookSpecificOutput"]
         check("bash path: shadow until its own date, so a would-deny is a note", ("permissionDecision" in bo,
               bo.get("additionalContext", "").startswith(f"{TAG} SHADOW would-deny")), (False, True))
         bo = bash_decide(bash, dict(rules, bash_mode="enforce"), run=ghrun)["hookSpecificOutput"]
@@ -828,13 +837,14 @@ def run(m) -> int:
         check("gh payload: a create with no fields has defaults and an unreadable body",
               (cp["tool_input"]["head"], cp["tool_input"]["base"], cp["tool_input"]["title"], cp["body_unreadable"]), ("", "main", "", True))
         check("gh payload: a draft create given as a literal true", gh_payload({"cwd": td, "tool_input":
-              {"command": "gh api repos/o/r/pulls -f head=b -f draft=true"}}), None)
+              {"command": "gh api repos/o/r/pulls -f head=b -f draft=true"}}), {"draft": True})
         check("gh payload: draft=false is gated", gh_payload({"cwd": td, "tool_input":
               {"command": "gh api repos/o/r/pulls -f head=b -F draft=false -f body=x"}})["tool_input"]["head"], "b")
         check("gh payload: a create keeps the session's other payload keys", gh_payload({"cwd": td, "transcript_rows": [1],
               "tool_input": {"command": "gh api repos/o/r/pulls -f head=b -f body=x"}})["transcript_rows"], [1])
-        check("gh payload: ready, PR readable but files not", gh_payload(bash, run=lambda a: (1, "") if a[-1].endswith("per_page=100")
-              else ghrun(a)).get("unreadable"), True)
+        asked = []
+        gh_payload(bash, run=lambda a: asked.append(a) or ghrun(a))
+        check("gh payload: ready asks GitHub for the PR only, never its file list", asked, [["gh", "api", "repos/o/r/pulls/5"]])
         check("gh payload: ready, files readable but PR not", gh_payload(bash, run=lambda a: ghrun(a) if a[-1].endswith("per_page=100")
               else (1, "")).get("unreadable"), True)
         check("gh payload: ready, a PR that is not an object", gh_payload(bash, run=lambda a: ghrun(a) if a[-1].endswith("per_page=100")
@@ -842,7 +852,7 @@ def run(m) -> int:
         check("gh payload: ready, readable", gh_payload(bash, run=ghrun).get("unreadable"), None)
         check("gh payload: ready keeps base keys, sets the tool name", (rp["tool_name"], rp["cwd"]), ("Bash:gh-ready-pr", td))
         check("gh payload: ready with no head ref", gh_payload(bash, run=lambda a: ghrun(a) if a[-1].endswith("per_page=100")
-              else (0, "{}"))["tool_input"], {"owner": "o", "repo": "r", "head": "", "title": "", "body": ""})
+              else (0, "{}"))["tool_input"], {"owner": "o", "repo": "r", "head": "", "base": "main", "title": "", "body": ""})
 
         def clone_run(argv):
             if "rev-parse" in argv:
@@ -853,11 +863,81 @@ def run(m) -> int:
                 return 0, "M\t.github/workflows/deploy.yml\n"
             return 0, ""
         create = {"cwd": td, "tool_input": {"command": "gh api repos/o/r/pulls -f title=LC-1 x -f head=lc1-x -f body=nothing"}}
-        co = bash_decide(create, rules, run=clone_run)["hookSpecificOutput"]
+        co = bash_decide(create, shadow, run=clone_run)["hookSpecificOutput"]
         check("bash create: a readable body with no line is a would-deny", co.get("additionalContext", "").startswith(f"{TAG} SHADOW would-deny"), True)
         un = {"cwd": td, "tool_input": {"command": "gh api repos/o/r/pulls -f title=LC-1 x -f head=lc1-x -F body=@-"}}
         uo = bash_decide(un, rules, run=clone_run)["hookSpecificOutput"]
         check("bash create: an unreadable body is NOT CHECKED even when the diff reads", "NOT CHECKED" in uo["additionalContext"], True)
+        # board 1596 fix 1: a body the hook cannot see yet is NOT CHECKED (a note), never a deny, even in enforce mode
+        enf = dict(rules, bash_mode="enforce")
+        with open(os.path.join(td, "nl.md"), "w") as fh:
+            fh.write("no review line")
+        os.makedirs(os.path.join(td, "sub"), exist_ok=True)
+        with open(os.path.join(td, "sub", "nl.md"), "w") as fh:
+            fh.write("no review line")
+
+        def verdict(cmd, run=clone_run):
+            o = (bash_decide({"cwd": td, "tool_input": {"command": cmd}}, enf, run=run) or {}).get("hookSpecificOutput") or {}
+            return "deny" if o.get("permissionDecision") == "deny" else "nc" if "NOT CHECKED" in o.get("additionalContext", "") else "silent"
+        mk = "gh api repos/o/r/pulls -f title=LC-1 -f head=lc1-x "
+        check("1596: a $VAR body is NOT CHECKED", verdict(mk + '-f body="$BODY"'), "nc")
+        check("1596: a $(cat f) body is NOT CHECKED", verdict(mk + '-F body="$(cat nl.md)"'), "nc")
+        check("1596: a backtick body is NOT CHECKED", verdict(mk + "-f body=`cat nl.md`"), "nc")
+        check("1596: a @$FILE body is NOT CHECKED", verdict(mk + "-F body=@$B"), "nc")
+        check("1596: a body file written earlier in the line is NOT CHECKED",
+              verdict("printf 'LCH-600-Review: skipped x' > nl.md; " + mk + "-F body=@nl.md"), "nc")
+        check("1596: a body file the line does not touch is still read (push, then create)",
+              verdict("git push -q origin lc1-x && " + mk + "-F body=@nl.md"), "deny")
+        check("1596: a relative body file after cd is read from there", verdict("cd sub && " + mk + "-F body=@nl.md"), "deny")
+        check("1596: after a cd the hook cannot follow, a body file is NOT CHECKED", verdict("cd $D && " + mk + "-F body=@nl.md"), "nc")
+        check("1596: a cd into a missing dir leaves the file unreadable", verdict("cd nowhere && " + mk + "-F body=@nl.md"), "nc")
+        check("1596: a draft create through Bash is silent (was a NOT CHECKED note)", verdict(mk + "-F draft=true -f body=x"), "silent")
+        seen = []
+
+        def patch_run(argv):
+            seen.append(argv)
+            return ghrun(argv)
+        check("1596: PATCH then ready in one line is NOT CHECKED", verdict(
+              "gh api -X PATCH repos/o/r/pulls/5 -F body=@nl.md && gh api -X POST repos/o/r/pulls/5/ccr/ready_for_review", patch_run), "nc")
+        check("1596: PATCH then ready is unreadable before any read", gh_payload({"cwd": td, "tool_input": {"command":
+              "gh api -X PATCH repos/o/r/pulls/5 -f body=x && gh api -X POST repos/o/r/pulls/5/ccr/ready_for_review"}},
+              run=lambda a: (_ for _ in ()).throw(AssertionError("ran")))["unreadable"], True)
+        check("1596: ...and GitHub is not read for it", [a for a in seen if a[0] == "gh"], [])
+        check("1596: a non-gh command before ready does not hide it",
+              verdict("sleep 1; gh api -X POST repos/o/r/pulls/5/ccr/ready_for_review", ghrun), "deny")
+        seen.clear()
+        verdict("gh api -X POST repos/o/r/pulls/5/ccr/ready_for_review", patch_run)
+        check("1596 fix 2: ready diffs the pushed head against the PR's base in the clone",
+              ["git", "-C", "/c", "fetch", "-q", "origin", "main", "lc1-x"] in seen, True)
+        check("live 12-27: a gh api named inside a heredoc script is not a call", verdict(
+              "python3 - <<'EOF'\nx = 'gh api -X POST repos/o/r/pulls/5/ccr/ready_for_review'\nEOF"), "silent")
+        check("live 12-27: a gh api inside a quoted string is not a call", verdict("echo 'gh api -X POST repos/o/r/pulls -f a'"), "silent")
+        check("a heredoc-written body file, then create on the next line, is NOT CHECKED",
+              verdict("cat > nl.md <<'EOF'\nLCH-600-Review: skipped x\nEOF\n" + mk + "-F body=@nl.md"), "nc")
+        check("a create on the line after a heredoc is still found", verdict("cat > o.md <<EOF\nx\nEOF\n" + mk + "-F body=@nl.md"), "deny")
+        check("a backslash-continued create is one command", verdict(mk + "\\\n -F body=@nl.md"), "deny")
+        check("review 7169: a VAR=value prefix is still the gh call", verdict("FOO=1 " + mk + "-F body=@nl.md"), "deny")
+        check("review 7169: sudo / env wrappers are still the gh call", (verdict("sudo " + mk + "-F body=@nl.md"),
+              verdict("env FOO=1 " + mk + "-F body=@nl.md")), ("deny", "deny"))
+        check("review 7169: an unparseable call behind a prefix is NOT CHECKED", verdict("FOO=1 gh api -X POST 'repos/o/r/pulls"), "nc")
+        check("review 7169: another file whose name contains the body's is not the body", verdict("echo other_nl.md; " + mk + "-F body=@nl.md"), "deny")
+        check("_written_before: a redirect glued to the name counts", _written_before("nl.md", [["printf", "x", ">sub/nl.md"]]), True)
+        check("_changes_pr_before: a prefixed git push counts", _changes_pr_before([["GIT_TRACE=1", "git", "push"]]), True)
+        check("review 7169: an unparsed echo of gh api text is silent", verdict("echo gh api -X POST repos/o/r/pulls -f a 'b"), "silent")
+        check("_launched: needs both words, gh then api", (_launched(["x", "api", "gh", "api", "p"]), _launched(["gh", "x", "api"])),
+              (["gh", "api", "p"], ["gh", "x", "api"]))
+        check("_launched: a segment with no gh api is unchanged", _launched(["FOO=1"]), ["FOO=1"])
+        check("review 7169: any launcher (nice, timeout 5) is still the gh call", (verdict("nice " + mk + "-F body=@nl.md"),
+              verdict("timeout 5 " + mk + "-F body=@nl.md")), ("deny", "deny"))
+        check("review 7169: draft=\"$DRAFT\" may be a draft, so NOT CHECKED, never a deny", verdict(mk + '-F draft="$DRAFT" -f body=no'), "nc")
+        check("review 7169: draft=false is still judged", verdict(mk + "-F draft=false -f body=no"), "deny")
+        check("_changes_pr_before: a wrapped git push counts", _changes_pr_before([["sudo", "/usr/bin/git", "push"]]), True)
+        check("_before: the call's own directory and the commands ahead of it",
+              _before("cd a && cd b; x y | gh api p", ["p"], "/r"), ("/r/a/b", [["x", "y"]]))
+        check("_written_before: matches the file's name in an earlier word", (_written_before("d/nl.md", [["cat", ">", "nl.md"]]),
+              _written_before("nl.md", [["git", "push"]])), (True, False))
+        check("_changes_pr_before: gh or git ahead of the call", (_changes_pr_before([["/usr/bin/git", "push"]]),
+              _changes_pr_before([["sleep", "1"]])), (True, False))
     me = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lch600-review-gate.py")
 
     def cli(stdin):

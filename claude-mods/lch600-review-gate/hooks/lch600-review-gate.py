@@ -799,33 +799,91 @@ def replay(since: str, rules: dict, owner: str = "brand-bridge-media", repo: str
 
 GH_HINT = re.compile(r"\bgh\b[^\n]*\bapi\b[^\n]*pulls")
 GH_PR_HINT = re.compile(r"\bgh\b[^\n]*\bapi\b[^\n]*(?:-X\s*POST|--method[ =]POST|ready_for_review|\s-[fF]\s|--input)")
+# `gh api` as words of a command (`FOO=1 sudo timeout 5 gh api ...`), not inside quoted text or a heredoc
+GH_CMD = re.compile(r"(?:^|[;&|(\n])\s*(?!(?:echo|printf|grep|rg|git)\b)[^;&|\n'\"]*?(?:^|\s|/)gh\s+api\b")  # `gh api` where a command starts, not inside text
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2[ \t]*(?=\n|$)", re.S)
 GH_PULLS = re.compile(r"^(?:/?repos/)([^/\s]+)/([^/\s]+)/pulls(?:/(\d+)((?:/ccr)?/ready_for_review)?)?/?$")
 
 
-def _gh_api_args(command: str) -> list[list[str]]:
-    """The argument lists of every `gh api ...` in a shell command line (split on ;, &&, ||, |)."""
+def _segments(command: str) -> list[list[str]]:
+    """The commands of a shell line, split on ;, &&, ||, | and newlines (an unparseable line gives none)."""
     import shlex
     try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|")
-        lex.whitespace_split = True
+        lex = shlex.shlex(command.replace("\\\n", " "), posix=True, punctuation_chars=";&|\n")
+        lex.whitespace, lex.whitespace_split = " \t\r", True
         toks = list(lex)
     except ValueError:
         return []
     out, cur = [], []
     for t in toks + [";"]:
-        if t and set(t) <= set(";&|"):
-            if len(cur) >= 2 and os.path.basename(cur[0]) == "gh" and cur[1] == "api":
-                out.append(cur[2:])
+        if t and set(t) <= set(";&|\n"):
+            if cur:
+                out.append(cur)
             cur = []
         else:
             cur.append(t)
     return out
 
 
-def _field_value(v: str, cwd: str) -> str | None:
+PRINTERS = ("echo", "printf", "grep", "rg", "git")  # commands that take `gh api` as text, never run it
+
+
+def _launched(seg: list[str]) -> list[str]:
+    """The segment from its `gh api` words on, whatever launches it (VAR=value, sudo, env, nice, timeout 5, ...);
+    the segment unchanged when it has none. Any launcher counts, so an unlisted one cannot hide a call (review 7169)."""
+    if seg and os.path.basename(seg[0]) in PRINTERS:
+        return seg
+    for i in range(len(seg) - 1):
+        if os.path.basename(seg[i]) == "gh" and seg[i + 1] == "api":
+            return seg[i:]
+    return seg
+
+
+def _is_gh_api(seg: list[str]) -> bool:
+    seg = _launched(seg)
+    return len(seg) >= 2 and os.path.basename(seg[0]) == "gh" and seg[1] == "api"
+
+
+def _gh_api_args(command: str) -> list[list[str]]:
+    """The argument lists of every `gh api ...` in a shell command line."""
+    return [_launched(seg)[2:] for seg in _segments(command) if _is_gh_api(seg)]
+
+
+def _before(command: str, args: list[str], cwd: str | None) -> tuple[str | None, list[list[str]]]:
+    """(the directory a `gh api` call runs in, the other commands that run before it in the same line).
+    LC-2209 board 1596: a body file written earlier in the same line, or a PR edited or pushed just before
+    ready_for_review, is not on disk or on GitHub yet when the hook runs, so those calls are NOT CHECKED, never denied."""
+    earlier = []
+    for seg in _segments(command):
+        if _is_gh_api(seg) and _launched(seg)[2:] == args:
+            break
+        if seg[0] == "cd" and len(seg) == 2 and cwd is not None and not re.search(r"[$`~*?]", seg[1]):
+            cwd = os.path.normpath(os.path.join(cwd, seg[1]))
+        elif seg[0] == "cd":
+            cwd = None  # cd to somewhere the hook cannot know (a variable, ~, a bare cd)
+        else:
+            earlier.append(seg)
+    return cwd, earlier
+
+
+def _written_before(name: str, earlier: list[list[str]]) -> bool:
+    """A file an earlier command in the line may write (it names the file): its text is not there yet."""
+    base = os.path.basename(name)  # a whole file name (`> nl.md`, `>sub/nl.md`), never a part of one (`other_nl.md`)
+    return any(os.path.basename(tok.lstrip("0123456789<>&")) == base for seg in earlier for tok in seg)
+
+
+def _changes_pr_before(earlier: list[list[str]]) -> bool:
+    """An earlier `gh` or `git` command (a body PATCH, a push) changes what the ready PR holds before it runs."""
+    return any(os.path.basename(tok) in ("gh", "git") for seg in earlier for tok in seg)
+
+
+SHELL_EXPANSION = re.compile(r"[$`]")  # "$BODY", "$(cat f)", `cat f`: the text only exists once the shell runs
+
+
+def _field_value(v: str, cwd: str | None) -> str | None:
     """A -F/-f value; `@file` is read from disk (None when unreadable, `@-` is stdin and cannot be seen)."""
     if v.startswith("@"):
-        if v == "@-":
+        if v == "@-" or cwd is None:
             return None
         try:
             with open(os.path.join(cwd, v[1:]), encoding="utf-8") as fh:
@@ -839,6 +897,7 @@ def parse_gh_pr(command: str, cwd: str) -> dict | None:
     """{kind: create|ready, owner, repo, number, fields} for a `gh api` PR create or ready_for_review, else None.
     A body that cannot be read (stdin, missing file) comes back as fields['body'] = None."""
     for args in _gh_api_args(command):
+        here, earlier = _before(command, args, cwd)
         method, path, fields, i = None, None, {}, 0
         while i < len(args):
             a = args[i]
@@ -852,7 +911,13 @@ def parse_gh_pr(command: str, cwd: str) -> dict | None:
                 continue
             elif a in ("-f", "-F", "--field", "--raw-field") and i + 1 < len(args):
                 k, _, v = args[i + 1].partition("=")
-                fields[k] = _field_value(v, cwd) if a in ("-F", "--field") else v
+                if SHELL_EXPANSION.search(v):
+                    fields[k] = None
+                elif a in ("-F", "--field"):
+                    seen = not (v.startswith("@") and _written_before(v[1:], earlier))
+                    fields[k] = _field_value(v, here if seen else None)
+                else:
+                    fields[k] = v
                 i += 2
                 continue
             elif not a.startswith("-") and path is None:
@@ -863,9 +928,13 @@ def parse_gh_pr(command: str, cwd: str) -> dict | None:
             continue
         owner, repo, number, ready = m.groups()
         if ready and (method or "GET") in ("POST", "PUT"):  # the ccr route takes POST; PUT kept for a direct form
-            return {"kind": "ready", "owner": owner, "repo": repo, "number": number, "fields": fields}
+            return {"kind": "ready", "owner": owner, "repo": repo, "number": number, "fields": fields,
+                    "unseen": _changes_pr_before(earlier)}
         if not number and (method or ("POST" if fields else "GET")) == "POST":
-            return {"kind": "create", "owner": owner, "repo": repo, "number": None, "fields": fields}
+            kind = "draft" if fields.get("draft") == "true" else "create"
+            if "draft" in fields and fields["draft"] is None:  # draft="$DRAFT": may be a draft, cannot know (review 7169)
+                fields["body"] = None
+            return {"kind": kind, "owner": owner, "repo": repo, "number": None, "fields": fields}
     return None
 
 
@@ -886,26 +955,30 @@ def gh_payload(payload: dict, run=_run) -> dict | None:
     g = parse_gh_pr(cmd, cwd)
     if not g:
         return None
+    if g["kind"] == "draft":
+        return {"draft": True}  # a draft is still being worked on; leaving draft is the gated move
     owner, repo = _resolve_placeholders(g["owner"], g["repo"], cwd, run)
     base = {k: v for k, v in payload.items() if k not in ("tool_name", "tool_input")}
     if g["kind"] == "create":
         f = g["fields"]
-        if f.get("draft") == "true":  # field values are always text (_field_value)
-            return None  # a draft is still being worked on; leaving draft is the gated move
         inp = {"owner": owner, "repo": repo, "head": f.get("head") or "", "base": f.get("base") or "main",
                "title": f.get("title") or "", "body": f.get("body")}
         return {**base, "tool_name": "Bash:gh-create-pr", "tool_input": inp, "body_unreadable": f.get("body") is None}
-    rc, pr = run(["gh", "api", f"repos/{owner}/{repo}/pulls/{g['number']}"])
-    rc2, files = run(["gh", "api", f"repos/{owner}/{repo}/pulls/{g['number']}/files?per_page=100"])
-    try:
-        pr, files = json.loads(pr) if rc == 0 else None, json.loads(files) if rc2 == 0 else None
-    except ValueError:
-        pr = files = None
-    if not isinstance(pr, dict) or not isinstance(files, list):
+    if g.get("unseen"):  # something earlier in the line (a PATCH of the body, a push) changes what GitHub holds
         return {**base, "tool_name": "Bash:gh-ready-pr", "tool_input": {"owner": owner, "repo": repo}, "unreadable": True}
+    rc, pr = run(["gh", "api", f"repos/{owner}/{repo}/pulls/{g['number']}"])
+    try:
+        pr = json.loads(pr) if rc == 0 else None
+    except ValueError:
+        pr = None
+    if not isinstance(pr, dict):
+        return {**base, "tool_name": "Bash:gh-ready-pr", "tool_input": {"owner": owner, "repo": repo}, "unreadable": True}
+    # The files come from the local clone like a create (changed_files), not GitHub's list, so the before and after
+    # text of a file whose rule reads it (json_grow, dispatch_retire) is judged as CI judges it (board 1596, #7156).
     inp = {"owner": owner, "repo": repo, "head": str((pr.get("head") or {}).get("ref") or ""),
+           "base": str((pr.get("base") or {}).get("ref") or "main"),
            "title": str(pr.get("title") or ""), "body": str(pr.get("body") or "")}
-    return {**base, "tool_name": "Bash:gh-ready-pr", "tool_input": inp, "pr_files": files}
+    return {**base, "tool_name": "Bash:gh-ready-pr", "tool_input": inp}
 
 
 def bash_rules(rules: dict) -> dict:
@@ -916,17 +989,20 @@ def bash_rules(rules: dict) -> dict:
 def bash_decide(payload: dict, rules: dict, run=_run) -> dict | None:
     """The answer for a Bash call: None for anything that is not a `gh api` PR create or ready_for_review.
     A PR call whose body or files cannot be read is NOT CHECKED (a note, never a pass); the CI step still judges it."""
-    cmd = str((payload.get("tool_input") or {}).get("command") or "")
+    # A heredoc body is text (a script, a PR body), not commands: a `gh api` named inside it is not a call (live, 12-27).
+    cmd = HEREDOC.sub("<<heredoc", str((payload.get("tool_input") or {}).get("command") or ""))
     # LC-2209 waived: a cost guard (register.ts pre-filters the same way); without it parse_gh_pr still answers None.
     if not GH_HINT.search(cmd):
         return None
-    g = gh_payload(payload, run)
+    g = gh_payload(dict(payload, tool_input={"command": cmd}), run)  # gh_payload reads only the command
+    if g is not None and g.get("draft"):
+        return None
     if g is None:
-        if GH_PR_HINT.search(cmd):
+        if GH_PR_HINT.search(cmd) and GH_CMD.search(cmd):
             return decide({"tool_input": {}}, None, rules)  # looks like a PR call we could not parse
         return None
     if g.get("unreadable") or g.get("body_unreadable"):
-        return decide(g, None, rules)
+        return decide(g, None, bash_rules(rules))
     r = payload_rules(g, rules)
     return decide(g, changed_files(g, r, run), bash_rules(rules))
 
