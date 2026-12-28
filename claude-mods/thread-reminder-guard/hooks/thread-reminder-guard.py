@@ -443,11 +443,19 @@ def _selftest() -> int:
             ck(read_cfg(fp)["mode"] == want, f"mode file {body} reads {want}")
         ck(read_cfg(os.path.join(d, "none")) == {"mode": "shadow", "review_by": ""}, "a missing mode file is shadow")
 
+    import subprocess
+    me = os.path.abspath(__file__)
+    for args, rc in ((["--other"], 2), ([], 0)):
+        got = subprocess.run([sys.executable, "-I", me, *args], input="{not json", capture_output=True, text=True, timeout=30)
+        ck(got.returncode == rc and ('"verdict"' in got.stdout) == (rc == 0), f"main with arguments {args} exits {rc}")
+
     print(f"thread-reminder-guard selftest: {checks - fails}/{checks} checks passed")
     return 1 if fails else 0
 
 
 def main() -> int:
+    if sys.argv[1:]:   # WORK-3222: the hook is called with no arguments; without this a broken --selftest switch exits 0 having tested nothing
+        return 2
     try:
         print(json.dumps(run(json.load(sys.stdin))))
     except Exception as exc:  # noqa: BLE001 -- fail open: a guard bug must never trap a session

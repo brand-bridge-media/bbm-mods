@@ -582,6 +582,8 @@ def _selftest() -> int:
     ck(run3.returncode == 0 and "error" in json.loads(run3.stdout), "main: garbage on stdin is reported as an error and exits 0 (a lookup never stops a session)")
     run4 = subprocess.run([sys.executable, "-I", me], input="[1,2]", capture_output=True, text=True, timeout=30)
     ck(json.loads(run4.stdout) == {"error": "unknown cmd None"}, "main: a JSON array is not a request")
+    run5 = subprocess.run([sys.executable, "-I", me, "--other"], input="{}", capture_output=True, text=True, timeout=30)
+    ck(run5.returncode == 2 and run5.stdout == "", "main: an unknown argument is refused, never answered as a request")
     ck(normalize({"tickets": ["lc-1345", "bad key"], "terms": ["Catalog-Ingest", "x'y"]}) == {"kind": "diagnosis", "topic": "LC-1345 catalog-ingest", "tickets": ["LC-1345"], "terms": ["catalog-ingest"], "prs": []}, "normalize: validated, kind defaults to diagnosis when terms are present")
     ck(normalize({"tickets": ["LC-1"]})["kind"] == "ticket-status" and normalize({"terms": ["some-slug"], "kind": "article-status"})["kind"] == "article-status", "normalize: ticket-only defaults to ticket-status; an explicit kind is kept")
     ck(normalize({"terms": ["some-slug"], "kind": "drop table"})["kind"] == "diagnosis", "normalize: an unknown kind is ignored")
@@ -605,6 +607,8 @@ def _selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv:
         return _selftest()
+    if sys.argv[1:]:   # WORK-3222: the hook is called with no arguments; without this a broken --selftest switch exits 0 having tested nothing
+        return 2
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         out = handle(payload if isinstance(payload, dict) else {})
