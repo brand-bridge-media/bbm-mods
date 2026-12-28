@@ -47,6 +47,15 @@ test('a migration-file write starts the check; other writes and non-CREATE SQL d
   expect(w.runs.length).toBe(2)
 })
 
+test('SQL naming the saved web pages starts the check, and a refusal stops it (WORK-3273)', async ($: any, on: any) => {
+  const w = world(on, { stdout: DENY })
+  const query = "select regexp_replace(content, 'a', '') from net._http_response"
+  const r: any = await $.tool.call({ tool: 'mcp__Supabase__execute_sql', project_id: 'p', query })
+  expect(String(r.deny ?? r.text)).toContain('[mod:supabase-guard] REFUSED')
+  expect(JSON.parse(w.runs[0]!.stdin).tool_input.query).toBe(query)
+  expect(w.reached.length).toBe(0)
+})
+
 test('a warning lets the call run (and the guards beneath it still run)', async ($: any, on: any) => {
   const w = world(on, { stdout: WARN })
   const r: any = await $.tool.call({ ...CREATE, query: 'create function public.f() returns int language sql security definer as $$ select 1 $$' })

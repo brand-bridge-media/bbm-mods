@@ -6,7 +6,9 @@ import { blockReason, contextOf, decisionOf, parseOut, resultText, runArgs, toas
 // Why (LCH-531; LCH-104, LCH-530): Supabase exposure rules R1-R5 (table RLS, view security_invoker,
 // SECURITY DEFINER revoke + search_path, grants to anon/authenticated, function search_path). Same
 // rules as the PR gate (supabase/tools/supabase_rules.py, a byte-identical copy here). Only SQL tools
-// carrying DDL or a grant, and migration-file writes, start the check.
+// carrying DDL or a grant, SQL naming pg_net's saved pages, and migration-file writes start the check.
+// The saved pages (WORK-3273): regular expressions over them most likely crashed production on
+// 2026-12-28, so page_regex.py refuses those. Review by 2027-03-28 (claude-mods/README.md).
 const MIGRATION = /(^|[\\/])supabase[\\/]migrations[\\/][^\\/]+\.sql$/
 const SQL_TOOL = /^mcp__.*__(execute_sql|apply_migration)$/
 
@@ -44,7 +46,7 @@ export const register: Register = on => {
     const tool = String((e as any).tool ?? '')
     if (!SQL_TOOL.test(tool) && !MIGRATION.test(String((e as any).file_path ?? ''))) return next(e)
     // \b, not \s: `create/**/table` is still a CREATE TABLE (the Python lexer strips the comment).
-    if (SQL_TOOL.test(tool) && !/\b(create|alter|grant|revoke)\b/i.test(String((e as any).query ?? ''))) return next(e)
+    if (SQL_TOOL.test(tool) && !/\b(create|alter|grant|revoke)\b|_http_response/i.test(String((e as any).query ?? ''))) return next(e)
     const v = preToolUse($, await runCheck($, 'supabase-guard.py', toolPayload(e as any)))
     if (!v) return next(e)
     if ('additionalContext' in v) {

@@ -13,6 +13,9 @@ unrevoked or without search_path, R4 unmarked GRANT to anon/authenticated) DENIE
 call, naming every blocking rule and its fix. WARN (R5) and NOT CHECKED (a DO block)
 ride along as context; the call runs.
 
+It also refuses P1 (page_regex.py, WORK-3273): a regular expression over the web pages saved
+in net._http_response, which most likely crashed production on 2026-12-28.
+
 WHY. Each rule broke in a real migration a reviewed PR shipped (LC-1550, LC-1611,
 LC-1099; LCH-530). The PR gate catches a PR; this catches the session before the file
 exists or the SQL runs, which is where those started.
@@ -27,6 +30,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import page_regex  # noqa: E402 - needs the path line above
 import supabase_rules as rules  # noqa: E402
 
 MIGRATION = re.compile(r"(?:^|/)supabase/migrations/[^/]+\.sql$")
@@ -70,10 +74,12 @@ def evaluate(tool_name: str, tool_input: dict) -> dict | None:
     if sql is None:  # not ours (equivalent-mutant note: the rules would also pass "", this just says so first)
         return None
     results = rules.evaluate(sql)
-    blocks = [r for r in results if r.verdict == rules.BLOCK]
+    blocks = [f"{r.rule} {r.reason}" for r in results if r.verdict == rules.BLOCK]
+    heavy = page_regex.check(sql)
+    if heavy:
+        blocks.append(heavy)
     if blocks:
-        return {"permissionDecision": "deny", "permissionDecisionReason": f"{CALLOUT} REFUSED: " + " || ".join(
-            f"{r.rule} {r.reason}" for r in blocks)}
+        return {"permissionDecision": "deny", "permissionDecisionReason": f"{CALLOUT} REFUSED: " + " || ".join(blocks)}
     notes = [f"{r.rule} {r.verdict}: {r.reason}" for r in results if r.verdict in (rules.WARN, rules.NOT_CHECKED)]
     return {"additionalContext": f"{CALLOUT} " + " | ".join(notes)} if notes else None
 
@@ -110,6 +116,16 @@ def _selftest() -> int:
     ck(bool(w) and "R5 WARN" in w.get("additionalContext", ""), "R5 warns, the call runs")
     n = evaluate(SQL, {"query": "do $$ begin perform 1; end $$"})
     ck(bool(n) and "NOT CHECKED" in n.get("additionalContext", ""), "a DO block is reported NOT CHECKED, not passed")
+
+    PAGES = "select regexp_replace(content, '<[^>]+>', ' ', 'g') from net._http_response where id = 1"
+    d = evaluate(SQL, {"query": PAGES})
+    ck(bool(d) and d["permissionDecision"] == "deny" and "P1 " in d["permissionDecisionReason"]
+       and "strpos()" in d["permissionDecisionReason"], "a regular expression over saved pages denied, naming the safe way")
+    ck(evaluate(SQL, {"query": "select substr(content, strpos(content, 'Width'), 200) from net._http_response "
+                               "where id = 1"}) is None, "strpos/substr over saved pages allowed, silently")
+    d = evaluate(SQL, {"query": BAD + "; " + PAGES})
+    ck(bool(d) and "R1 " in d["permissionDecisionReason"] and "P1 " in d["permissionDecisionReason"],
+       "an exposure rule and P1 are named together")
 
     with tempfile.TemporaryDirectory() as tmp:
         mig = os.path.join(tmp, "supabase", "migrations", "20261020000000_x.sql")
