@@ -1,0 +1,8 @@
+{
+  "name": "t2-panel-guard",
+  "version": "0.1.1798493829",
+  "description": "No approval card for a PR and no signing of the operator's yes unless the seven-row panel for that version was posted first (WORK-3271): a logged note in shadow, a refusal in enforce.",
+  "author": {
+    "name": "Brand Bridge Media"
+  }
+}

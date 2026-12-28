@@ -168,6 +168,11 @@
       "name": "thread-reminder-guard",
       "source": "./claude-mods/thread-reminder-guard",
       "description": "A project thread that schedules its own wake-up for a later day must also set the visible thread reminder (WORK-3154): advice on the scheduling call, a logged would-block at the turn end (enforce: one refusal)."
+    },
+    {
+      "name": "t2-panel-guard",
+      "source": "./claude-mods/t2-panel-guard",
+      "description": "No approval card for a PR and no signing of the operator's yes unless the seven-row panel for that version was posted first (WORK-3271): a logged note in shadow, a refusal in enforce."
     }
   ],
   "description": "Claude Code mods (plugins of function hooks) for Brand Bridge Media sessions; sources live in claude-mods/."

@@ -1,0 +1,5 @@
+{
+ "_why": "bbm-work #3271, operating value 1: a new guard logs before it blocks. shadow = a note to the session plus one guard_events row (would-deny), nothing is refused. enforce = refuse the card or the signing until the panel is posted. off = nothing (the one switch). On review_by, read select * from guard_events where mod = 't2-panel-guard' and flip to enforce by PR once no would-deny row is a false alarm.",
+ "mode": "shadow",
+ "review_by": "2027-01-04"
+}
