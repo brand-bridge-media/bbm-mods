@@ -56,6 +56,26 @@ test('SQL naming the saved web pages starts the check, and a refusal stops it (W
   expect(w.reached.length).toBe(0)
 })
 
+test('SQL that reads a secret starts the check, and a refusal stops it (WORK-3282)', async ($: any, on: any) => {
+  const w = world(on, { stdout: DENY })
+  for (const query of ["select decrypted_secret from vault.decrypted_secrets where name = 'k'",
+    "select public.get_secret('k')", 'select get_webflow_api_token()', 'select vault._crypto_aead_det_decrypt(1)']) {
+    const r: any = await $.tool.call({ tool: 'mcp__Supabase__execute_sql', project_id: 'p', query })
+    expect(String(r.deny ?? r.text)).toContain('[mod:supabase-guard] REFUSED')
+  }
+  expect(w.runs.length).toBe(4)
+  expect(w.reached.length).toBe(0)
+})
+
+test('a secret used in a request header runs when the check is silent (WORK-3282)', async ($: any, on: any) => {
+  const w = world(on, { stdout: '' })
+  const query = "select net.http_get('u', headers => jsonb_build_object('a', (select decrypted_secret from vault.decrypted_secrets where name = 'k')))"
+  const r: any = await $.tool.call({ tool: 'mcp__Supabase__execute_sql', project_id: 'p', query })
+  expect(r.deny).toBeUndefined()
+  expect(w.runs.length).toBe(1)
+  expect(w.reached.length).toBe(1)
+})
+
 test('a warning lets the call run (and the guards beneath it still run)', async ($: any, on: any) => {
   const w = world(on, { stdout: WARN })
   const r: any = await $.tool.call({ ...CREATE, query: 'create function public.f() returns int language sql security definer as $$ select 1 $$' })

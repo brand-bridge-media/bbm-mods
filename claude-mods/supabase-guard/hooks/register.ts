@@ -9,7 +9,11 @@ import { blockReason, contextOf, decisionOf, parseOut, resultText, runArgs, toas
 // carrying DDL or a grant, SQL naming pg_net's saved pages, and migration-file writes start the check.
 // The saved pages (WORK-3273): regular expressions over them most likely crashed production on
 // 2026-12-28, so page_regex.py refuses those. Review by 2027-03-28 (claude-mods/README.md).
+// Vault secrets (WORK-3282): a query that would return one is refused by secret_read.py, because the
+// result is saved with the conversation. Review by 2027-03-29.
 const MIGRATION = /(^|[\\/])supabase[\\/]migrations[\\/][^\\/]+\.sql$/
+const SQL_WORTH_CHECKING =
+  /\b(create|alter|grant|revoke)\b|_http_response|decrypted_secret|_crypto_aead|get_\w*(secret|key|token|service_account)/i
 const SQL_TOOL = /^mcp__.*__(execute_sql|apply_migration)$/
 
 // --- $ helpers. They live in this file because the plugin validator follows $ only into functions
@@ -46,7 +50,7 @@ export const register: Register = on => {
     const tool = String((e as any).tool ?? '')
     if (!SQL_TOOL.test(tool) && !MIGRATION.test(String((e as any).file_path ?? ''))) return next(e)
     // \b, not \s: `create/**/table` is still a CREATE TABLE (the Python lexer strips the comment).
-    if (SQL_TOOL.test(tool) && !/\b(create|alter|grant|revoke)\b|_http_response/i.test(String((e as any).query ?? ''))) return next(e)
+    if (SQL_TOOL.test(tool) && !SQL_WORTH_CHECKING.test(String((e as any).query ?? ''))) return next(e)
     const v = preToolUse($, await runCheck($, 'supabase-guard.py', toolPayload(e as any)))
     if (!v) return next(e)
     if ('additionalContext' in v) {

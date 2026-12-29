@@ -16,6 +16,9 @@ ride along as context; the call runs.
 It also refuses P1 (page_regex.py, WORK-3273): a regular expression over the web pages saved
 in net._http_response, which most likely crashed production on 2026-12-28.
 
+And S1 (secret_read.py, WORK-3282), on `execute_sql` only: a query whose result could carry a
+Vault secret into the conversation. A migration returns no rows, so it is not judged by S1.
+
 WHY. Each rule broke in a real migration a reviewed PR shipped (LC-1550, LC-1611,
 LC-1099; LCH-530). The PR gate catches a PR; this catches the session before the file
 exists or the SQL runs, which is where those started.
@@ -31,6 +34,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import page_regex  # noqa: E402 - needs the path line above
+import secret_read  # noqa: E402
 import supabase_rules as rules  # noqa: E402
 
 MIGRATION = re.compile(r"(?:^|/)supabase/migrations/[^/]+\.sql$")
@@ -78,6 +82,9 @@ def evaluate(tool_name: str, tool_input: dict) -> dict | None:
     heavy = page_regex.check(sql)
     if heavy:
         blocks.append(heavy)
+    secret = secret_read.check(sql) if tool_name.endswith("__execute_sql") else None
+    if secret:
+        blocks.append(secret)
     if blocks:
         return {"permissionDecision": "deny", "permissionDecisionReason": f"{CALLOUT} REFUSED: " + " || ".join(blocks)}
     notes = [f"{r.rule} {r.verdict}: {r.reason}" for r in results if r.verdict in (rules.WARN, rules.NOT_CHECKED)]
@@ -126,6 +133,15 @@ def _selftest() -> int:
     d = evaluate(SQL, {"query": BAD + "; " + PAGES})
     ck(bool(d) and "R1 " in d["permissionDecisionReason"] and "P1 " in d["permissionDecisionReason"],
        "an exposure rule and P1 are named together")
+
+    KEY = "select decrypted_secret from vault.decrypted_secrets where name = 'webflow_api_token'"
+    d = evaluate(SQL, {"query": KEY})
+    ck(bool(d) and d["permissionDecision"] == "deny" and "S1 " in d["permissionDecisionReason"],
+       "a query that returns a secret denied (WORK-3282)")
+    ck(evaluate(SQL, {"query": f"select net.http_get('u', headers => jsonb_build_object('a', ({KEY}))) as id"}) is None,
+       "the same secret inside a request header allowed, silently")
+    ck(evaluate("mcp__Supabase__apply_migration", {"name": "m", "query": KEY}) is None,
+       "a migration returns no rows: S1 does not judge it")
 
     with tempfile.TemporaryDirectory() as tmp:
         mig = os.path.join(tmp, "supabase", "migrations", "20261020000000_x.sql")
