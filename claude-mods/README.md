@@ -87,7 +87,8 @@ claude-mods/<mod>/
 
 Add a mod: create `claude-mods/<mod>/`, then append one entry to
 `.claude-plugin/plugins[]` with `"source": "./claude-mods/<mod>"`. CI fails if a mod
-dir is not listed.
+dir is not listed, or if its description (here or in `plugin.json`) is over 500 characters: above that
+claude.ai shows the operator a warning at every sync (seen on `supabase-guard`, 2026-12-29).
 
 The marketplace file sits at the **repo root**, not under `claude-mods/`: installing
 `owner/repo` looks for `.claude-plugin/marketplace.json` at the root (measured: a

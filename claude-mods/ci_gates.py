@@ -6,6 +6,7 @@ empty / decoy / zero-pass / ambiguous input and asserts it says NO. A gate that 
 never been seen red is not verified (guardrail-design).
 
   ci_gates.py listed <marketplace.json> <mod>    exit 0 iff plugins[].source == ./claude-mods/<mod>
+                                                  and neither copy of its description is over 500 characters
   ci_gates.py summary <test-output-file> <rc>     prints pass count iff one clean summary, exit 0
   ci_gates.py --selftest
 """
@@ -27,6 +28,34 @@ def is_listed(marketplace_text: str, mod: str) -> bool:
         return False
     want = "./claude-mods/" + mod
     return any(isinstance(p, dict) and p.get("source") == want for p in plugins)
+
+
+# claude.ai's marketplace page warns the operator above this on every sync ("Plugin description must be at most
+# 500 characters", seen on supabase-guard 2026-12-29); `claude plugin validate` does not check it.
+MAX_DESCRIPTION = 500
+
+
+def description_length(manifest_text: str, mod: str) -> int:
+    """Length of the mod's description in its plugin.json or its marketplace entry; 0 when there is none."""
+    data = json.loads(manifest_text)
+    entry = next((p for p in data["plugins"] if p.get("source") == "./claude-mods/" + mod), {}) if "plugins" in data else data
+    return len(entry.get("description", ""))
+
+
+def check_listed(marketplace: str, mod: str) -> int:
+    """0 iff the mod can ship cleanly: it is listed, and claude.ai will not warn about its description."""
+    with open(marketplace) as fh:
+        text = fh.read()
+    if not is_listed(text, mod):
+        return 1
+    plugin = os.path.join(os.path.dirname(marketplace), "..", "claude-mods", mod, ".claude-plugin", "plugin.json")
+    with open(plugin) as fh:
+        lengths = {marketplace: description_length(text, mod), plugin: description_length(fh.read(), mod)}
+    too_long = {path: n for path, n in lengths.items() if n > MAX_DESCRIPTION}
+    for path, n in too_long.items():
+        print(f"::error file={os.path.normpath(path)}::description of '{mod}' is {n} characters, claude.ai allows "
+              f"{MAX_DESCRIPTION}: shorten it (this, not the listing, is why the next line fails)")
+    return 1 if too_long else 0
 
 
 def clean_pass_count(out: str, rc: int):
@@ -68,12 +97,20 @@ def selftest() -> int:
     ]
     # The command line CI calls: the exit code is the verdict.
     with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
-        market, clean, broken = (os.path.join(d, n) for n in ("m.json", "clean", "broken"))
-        for path, text in ((market, '{"plugins":[{"source":"./claude-mods/a"}]}'), (clean, good), (broken, good + " 1 fail\n")):
+        market, clean, broken = (os.path.join(d, n) for n in (".claude-plugin/m.json", "clean", "broken"))
+        # a: no description. b: not listed. c: exactly at the limit in both files. e: one over in the listing. f: one over in plugin.json.
+        sizes = {"a": (0, 0), "c": (500, 500), "e": (501, 500), "f": (500, 501)}
+        listing = {"plugins": [{"source": "./claude-mods/" + m, "description": "x" * n} for m, (n, _) in sizes.items()]}
+        files = [(market, json.dumps(listing)), (clean, good), (broken, good + " 1 fail\n")]
+        files += [(os.path.join(d, "claude-mods", m, ".claude-plugin", "plugin.json"), json.dumps({"description": "x" * n}))
+                  for m, (_, n) in sizes.items()]
+        for path, text in files:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as fh:
                 fh.write(text)
         cases += [("cli " + " ".join(os.path.basename(a) for a in args), main(["ci_gates.py", *args]), want) for args, want in (
             (["listed", market, "a"], 0), (["listed", market, "b"], 1), (["listed", market], 2),
+            (["listed", market, "c"], 0), (["listed", market, "e"], 1), (["listed", market, "f"], 1),
             (["summary", clean, "0"], 0), (["summary", clean, "1"], 1), (["summary", broken, "0"], 1),
             (["summary", clean], 2), (["nothing", clean, "0"], 2), ([], 2))]
     bad = [c for c in cases if c[1] != c[2]]
@@ -88,7 +125,7 @@ def main(argv) -> int:
     if argv[1:] == ["--selftest"]:
         return selftest()
     if len(argv) == 4 and argv[1] == "listed":
-        return 0 if is_listed(open(argv[2]).read(), argv[3]) else 1
+        return check_listed(argv[2], argv[3])
     if len(argv) == 4 and argv[1] == "summary":
         n = clean_pass_count(open(argv[2]).read(), int(argv[3]))
         if n is None:
