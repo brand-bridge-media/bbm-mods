@@ -35,6 +35,23 @@ export type ReviewSeen = {
   readAt: number
 }
 
+/** A refresh article, or one of its cards, as this session last read it from Webflow (rule 9, bbm-work#3322). */
+export type ArticleSeen = {
+  collection: string
+  name: string
+  /** a card's article (its `blog-post` reference); '' on an article */
+  blogPost: string
+  /** the cards an article shows (its `best-products` list); empty on a card */
+  cards: string[]
+  lastUpdated: string
+  /** '' when it was never published */
+  lastPublished: string
+  isArchived: boolean
+  isDraft: boolean
+  /** ms epoch of the read */
+  readAt: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'refresh-run-guard': {
@@ -49,6 +66,10 @@ declare module 'claude-code' {
       deadLinks: Record<string, CatalogCtx>
       /** Webflow item id -> a review's slug and last edit as this session read them, cleared by any Webflow write (bbm-work#3175) */
       reviewSeen: Record<string, ReviewSeen>
+      /** Webflow item id -> an article or card as this session read it, cleared by any Webflow write (bbm-work#3322) */
+      articleSeen: Record<string, ArticleSeen>
+      /** article Webflow id -> its one open refresh run, from the canonical read (bbm-work#3322) */
+      articleRuns: Record<string, CatalogCtx>
     }
   }
 }

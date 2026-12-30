@@ -1,7 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { CatalogCtx, CatalogSeen, PassAEntry, ReviewSeen } from '../types'
+import type { ArticleSeen, CatalogCtx, CatalogSeen, PassAEntry, ReviewSeen } from '../types'
+import { BEST_PRODUCTS, BLOG_POSTS, RUN_SQL_HEAD, articleAllowed, articleAsk, articleNext, describeArticle, judgeArticle } from './article_publish'
+import type { ArticleJudgement } from './article_publish'
 import { plainView } from './plain'
 import { AUDIT_RUNS_ARGV, REVIEWS_COLLECTION, REVIEW_NEXT, describeReviews, judgeReviews, parseRuns, reviewAsk } from './review_publish'
 import type { ReviewReceipt } from './review_publish'
@@ -618,8 +620,8 @@ const STAGING_NOTE =
 // ---------- rule 5: Catalog & Prices may publish Products and Brands (LC-2297) ----
 //
 // Why: operator decision (2026-11-19, repeated 2026-11-20) that Catalog & Prices (LC-429) publishes the
-// Products and Brands items itself once each is verified correct, complete and current. Every other publish
-// stays the human click above. The allowance is narrow on purpose:
+// Products and Brands items itself once each is verified correct, complete and current. Reviews (rule 8) and a
+// refresh run's article (rule 9) have rules of their own; every other publish stays the human click above. The allowance is narrow on purpose:
 //  * only a call whose EVERY action is exactly `publish_collection_items` on the Products or Brands collection
 //    id (never a name), with plain item ids and no locale list; anything else keeps the old deny;
 //  * only items whose staged fields THIS session read from Webflow after its last Webflow write, and (Products)
@@ -735,6 +737,32 @@ const REVIEW_COLLECTIONS: Record<string, string> = { [REVIEWS_COLLECTION]: 'Revi
 
 export const catalogPublishItems = (input: unknown): CatalogItem[] | null => publishItemsOf(input, CATALOG_COLLECTIONS)
 export const reviewPublishItems = (input: unknown): CatalogItem[] | null => publishItemsOf(input, REVIEW_COLLECTIONS)
+
+// Rule 9 (bbm-work#3322): what this session read of a refresh article, its cards and its open run.
+const articleSeen = atom({ plugin: 'refresh-run-guard', key: 'articleSeen' } as const, {} as Record<string, ArticleSeen>)
+const articleRuns = atom({ plugin: 'refresh-run-guard', key: 'articleRuns' } as const, {} as Record<string, CatalogCtx>)
+const ARTICLE_COLLECTIONS: Record<string, string> = { [BLOG_POSTS]: 'Blog Posts', [BEST_PRODUCTS]: 'Best Products Data' }
+const LC_PROJECT = 'tlcbwwgfqnasmiipgmmd'
+const RUN_HEAD_NORM = norm(RUN_SQL_HEAD)
+
+export const articlePublishItems = (input: unknown): CatalogItem[] | null => publishItemsOf(input, ARTICLE_COLLECTIONS)
+const touchesArticles = (input: unknown): boolean =>
+  actionsOf(input).some(a => {
+    const id = a.publish_collection_items?.collection_id
+    return typeof id === 'string' && id in ARTICLE_COLLECTIONS
+  })
+
+/** The article a canonical open-run read asked for, or null. Only our own Supabase project is evidence. */
+export function runSqlId(e: any): string | null {
+  const from = (k: string): unknown[] => [e?.[k], e?.input?.[k]].filter(v => v !== undefined)
+  const queries = from('query')
+  const projects = from('project_id')
+  if (queries.length !== 1 || typeof queries[0] !== 'string' || queries[0].length > 20_000) return null
+  if (projects.length !== 1 || projects[0] !== LC_PROJECT) return null
+  const q = norm(queries[0]).replace(/;$/, '')
+  const m = q.startsWith(RUN_HEAD_NORM) ? /^'([0-9a-f]{24})'\)$/.exec(q.slice(RUN_HEAD_NORM.length)) : null
+  return m ? m[1] : null
+}
 const touchesReviews = (input: unknown): boolean =>
   actionsOf(input).some(a => a.publish_collection_items?.collection_id === REVIEWS_COLLECTION)
 
@@ -799,24 +827,24 @@ export function catalogNearMiss(input: unknown): string | null {
     const id = a.publish_collection_items?.collection_id
     return !(typeof id === 'string' && id in CATALOG_COLLECTIONS)
   })
-  if (foreign) return 'also publishes a collection other than Products or Brands (articles stay a human click)'
+  if (foreign) return 'also publishes a collection other than Products or Brands (an article and its cards go out in a call of their own, rule 9)'
   return 'does not send plain item ids (request.itemIds, or request.items with only an id each; no locales, no other keys, 1 to 100 ids of 24 hex characters)'
 }
 
-/** A single-action staged read of a catalog or review collection in the primary locale: the only read recorded. */
+/** A single-action staged read of a catalog, review or article collection in the primary locale: the only read recorded. */
 function catalogRead(input: unknown): string | null {
   const actions = actionsOf(input)
   if (actions.length !== 1) return null
   const body = actions[0]?.list_collection_items
   if (!body || typeof body !== 'object') return null
   const collection = body.collection_id
-  if (typeof collection !== 'string' || !(collection in CATALOG_COLLECTIONS || collection in REVIEW_COLLECTIONS)) return null
+  if (typeof collection !== 'string' || !(collection in CATALOG_COLLECTIONS || collection in REVIEW_COLLECTIONS || collection in ARTICLE_COLLECTIONS)) return null
   const req = body.request
   if (req && typeof req === 'object' && ('cmsLocaleId' in req || 'allCmsLocales' in req)) return null
   return collection
 }
 
-type StagedItem = { id: string; fieldData: Json; isArchived: boolean; isDraft: boolean; lastUpdated: string }
+type StagedItem = { id: string; fieldData: Json; isArchived: boolean; isDraft: boolean; lastUpdated: string; lastPublished: string }
 function catalogItemsIn(text: string | undefined): StagedItem[] {
   const out: StagedItem[] = []
   const walk = (v: unknown, depth: number): void => {
@@ -825,7 +853,7 @@ function catalogItemsIn(text: string | undefined): StagedItem[] {
     const o = v as Json
     if (typeof o.id === 'string' && WEBFLOW_ID.test(o.id) && o.fieldData && typeof o.fieldData === 'object' && !Array.isArray(o.fieldData)) {
       // Anything but a stated `isDraft: false` reads as a draft: rule 8 never passes on a missing flag.
-      out.push({ id: o.id, fieldData: o.fieldData, isArchived: o.isArchived === true, isDraft: o.isDraft !== false, lastUpdated: String(o.lastUpdated ?? '') })
+      out.push({ id: o.id, fieldData: o.fieldData, isArchived: o.isArchived === true, isDraft: o.isDraft !== false, lastUpdated: String(o.lastUpdated ?? ''), lastPublished: String(o.lastPublished ?? '') })
       return
     }
     for (const x of Object.values(o)) walk(x, depth + 1)
@@ -866,7 +894,7 @@ export function parseCatalogVerdict(r: { exitCode?: number; stdout?: unknown } |
 
 const CATALOG_NEXT =
   'To publish: read each item with data_cms_tool list_collection_items (one action, that collection, no locale) after your last write, ' +
-  'run the context query for Products items, fix any BLOCK, then publish again. Articles stay a human click.'
+  'run the context query for Products items, fix any BLOCK, then publish again.'
 
 // The refusal for a Products/Brands publish that misses rule 5's shape: says what to change, not "Pass A".
 function nearMissDeny(keys: string[], miss: string): string {
@@ -1000,6 +1028,16 @@ async function reviewCheck($: any, items: CatalogItem[]): Promise<ReviewReceipt[
   return judgeReviews(items.map(i => i.id), await read($, reviewSeen), runs, await $.clock.now())
 }
 
+// Rule 9: judged from what this session read; nothing is fetched here.
+async function articleCheck($: any, items: CatalogItem[]): Promise<ArticleJudgement> {
+  return judgeArticle(items, await read($, articleSeen), await read($, articleRuns), await $.clock.now())
+}
+const articleDeny = (j: ArticleJudgement): string =>
+  `Article publish refused; every item needs PASS. Receipts: ${describeArticle(j.receipts)}. ${articleNext(j.articleId)}`
+const articleShapeDeny = (keys: string[], passAState: string): string =>
+  `publish-shaped Webflow call (${keys.join(', ')}). An article publish must be a call of its own, with plain item ids of Blog Posts ` +
+  `and Best Products Data and nothing else. ${passAState} ${articleNext('')}`
+
 export const register: Register = on => {
   // Rule 1 ------------------------------------------------------------
   on('tool.call', { tool: SQL_TOOL }, async ($, e: any, next) => {
@@ -1022,6 +1060,15 @@ export const register: Register = on => {
       if (deadIds) {
         const got = rowsById(text, deadIds, await $.clock.now())
         if (Object.keys(got).length) await update($, deadLinks, m => cap({ ...m, ...got }))
+      }
+      const runOf = ok ? runSqlId(e) : null
+      if (runOf) {
+        // No row (no open run) or two rows (two open runs) leaves no evidence, and an older read never lingers.
+        const got = rowsById(text, [runOf], await $.clock.now())
+        await update($, articleRuns, m => {
+          const { [runOf]: _old, ...rest } = m
+          return cap({ ...rest, ...got })
+        })
       }
     } catch { /* evidence lost, result intact */ }
     return ran
@@ -1137,10 +1184,24 @@ export const register: Register = on => {
         'Check publishedItemIds against the ids sent, then run run-review-audit.yml with target live before reporting it done.'
       return { ...ranRev, context: [...(ranRev.context ?? []), say($, note)] }
     }
+    const article = keys.length ? articlePublishItems(e) : null
+    if (article) {
+      // Rule 9: the run, its approval and its audit are judged here; tool.check below then asks the operator.
+      const j = await articleCheck($, article)
+      if (!articleAllowed(j)) return { deny: say($, articleDeny(j)) }
+      const ranArt: any = await next(e)
+      if (ranArt.deny !== undefined) return ranArt
+      // The publish changes every item's times, so the reads behind it are void.
+      await update($, articleSeen, () => ({}))
+      const note = `Article publish allowed by the operator (bbm-work#3322). Receipts: ${describeArticle(j.receipts)}. ` +
+        'Check publishedItemIds against the ids sent and read any errors, then run Pass B before reporting it live.'
+      return { ...ranArt, context: [...(ranArt.context ?? []), say($, note)] }
+    }
     if (keys.length && touchesReviews(e)) return { deny: say($, `a review publish must be a call of its own with plain item ids. ${REVIEW_NEXT}`) }
     if (keys.length) {
       const miss = catalogNearMiss(e)
       if (miss) return { deny: say($, nearMissDeny(keys, miss)) }
+      if (touchesArticles(e)) return { deny: say($, articleShapeDeny(keys, describePassA(await read($, passA)))) }
       return {
         deny: say(
           $,
@@ -1176,6 +1237,7 @@ export const register: Register = on => {
         // Rule 5: any Webflow write may have changed a staged catalog item, so every staged read is void.
         await update($, catalogSeen, () => ({}))
         await update($, reviewSeen, () => ({}))
+        await update($, articleSeen, () => ({}))
         await paintStatus($)
       } else {
         const seen: Record<string, number> = {}
@@ -1186,15 +1248,28 @@ export const register: Register = on => {
           const at = await $.clock.now()
           const got: Record<string, CatalogSeen> = {}
           const revs: Record<string, ReviewSeen> = {}
+          const arts: Record<string, ArticleSeen> = {}
           for (const it of catalogItemsIn(ran.text)) {
             if (collection in REVIEW_COLLECTIONS) {
               revs[it.id] = { slug: String(it.fieldData.slug ?? ''), lastUpdated: it.lastUpdated, isArchived: it.isArchived, isDraft: it.isDraft, readAt: at }
+              continue
+            }
+            if (collection in ARTICLE_COLLECTIONS) {
+              const f = it.fieldData
+              const isArticle = collection === BLOG_POSTS
+              arts[it.id] = {
+                collection, name: String(f.name ?? ''), readAt: at,
+                blogPost: !isArticle && typeof f['blog-post'] === 'string' ? f['blog-post'] : '',
+                cards: isArticle && Array.isArray(f['best-products']) ? f['best-products'].map(String) : [],
+                lastUpdated: it.lastUpdated, lastPublished: it.lastPublished, isArchived: it.isArchived, isDraft: it.isDraft,
+              }
               continue
             }
             got[it.id] = { collection, fieldData: it.fieldData, isArchived: it.isArchived, readAt: at }
           }
           if (Object.keys(got).length) await update($, catalogSeen, m => cap({ ...m, ...got }))
           if (Object.keys(revs).length) await update($, reviewSeen, m => cap({ ...m, ...revs }))
+          if (Object.keys(arts).length) await update($, articleSeen, m => cap({ ...m, ...arts }))
         }
       }
       return ran
@@ -1233,11 +1308,21 @@ export const register: Register = on => {
       if (beneath?.decision === 'deny') return beneath
       return { decision: 'ask', reason: say($, reviewAsk(reviews.map(i => i.id), await read($, reviewSeen))) }
     }
+    // Rule 9: judged again here, so the prompt is never shown for a publish the evidence does not support.
+    const article = keys.length ? articlePublishItems(e.input) : null
+    if (article) {
+      const j = await articleCheck($, article)
+      if (!articleAllowed(j)) return { decision: 'deny', reason: say($, articleDeny(j)) }
+      const beneath: any = await next(e)
+      if (beneath?.decision === 'deny') return beneath
+      return { decision: 'ask', reason: say($, articleAsk(article, j)) }
+    }
     // Rule 6: a staging-subdomain-only site publish (LC-2751).
     if (keys.length && stagingPublishOnly(e.input)) return next(e)
     if (keys.length) {
       const miss = catalogNearMiss(e.input)
       if (miss) return { decision: 'deny', reason: say($, nearMissDeny(keys, miss)) }
+      if (touchesArticles(e.input)) return { decision: 'deny', reason: say($, articleShapeDeny(keys, describePassA(await read($, passA)))) }
       return {
         decision: 'deny',
         reason: say(

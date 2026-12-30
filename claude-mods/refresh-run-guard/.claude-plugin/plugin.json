@@ -1,9 +1,9 @@
 {
   "name": "refresh-run-guard",
-  "version": "0.3.1798263481",
+  "version": "0.3.1798643694",
   "author": {
     "name": "Brand Bridge Media"
   },
-  "description": "Guards the refresh run: no hand-written receipts, no Bash publish path, Pass A freshness tracking, Webflow payload checks, no slug on an update, no live publish through any Webflow tool; Products and Brands publishes only on a per-item readiness PASS (LC-2297); hands-on reviews only on a passing staging audit and the operator's yes (bbm-work#3175).",
+  "description": "Guards the refresh run: no hand-written receipts, no Bash publish path, Pass A freshness tracking, Webflow payload checks, no slug on an update, no live publish through any Webflow tool; Products and Brands publishes only on a per-item readiness PASS (LC-2297); reviews only on a passing staging audit and the operator's yes (bbm-work#3175); a refresh run's article and its cards only on the operator's recorded yes, a full Pass A after the last edit and the operator's Allow (bbm-work#3322).",
   "types": "./types/index.d.ts"
 }

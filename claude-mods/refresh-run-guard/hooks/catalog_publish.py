@@ -5,8 +5,8 @@ WHY THIS EXISTS. Operator decision (2026-11-19, repeated 2026-11-20): Catalog & 
 publishes the Webflow Products and Brands items itself, once each one is verified correct,
 complete and current. refresh-run-guard denied EVERY publish_collection_items call ("publishing
 is a human click"), so that decision had no allowed path and the publish fell back to the
-operator's own click (LC-2293, deep sofas). Articles (Blog Posts, Best Products Data) stay a
-human click behind Pass A; this file never sees them.
+operator's own click (LC-2293, deep sofas). Articles (Blog Posts, Best Products Data) have a
+rule of their own (rule 9, article_publish.ts); this file never sees them.
 
 WHAT IT DECIDES. register.ts calls this ONLY for a call whose every action is exactly
 `publish_collection_items` on the Products or Brands collection id. For each item it writes one

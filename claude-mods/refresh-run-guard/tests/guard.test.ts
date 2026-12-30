@@ -46,7 +46,6 @@ test('rule 3 tracks Pass A and goes stale after a Webflow write', async ($, on) 
   expect(fresh.deny).toContain('best-sofas: fresh')
   await $.tool.call({ tool: WF, ...update(BLOG, { 'meta-description': 'x' }) } as any)
   const stale: any = await $.tool.call({ tool: WF, actions: [{ publish_collection_items: { collection_id: BLOG } }] } as any)
-  expect(stale.deny).toContain('Pass A stale')
   expect(stale.deny).toContain('best-sofas: STALE')
 })
 

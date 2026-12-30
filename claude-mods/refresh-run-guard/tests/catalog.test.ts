@@ -3,7 +3,7 @@ import { test, expect, mock } from 'claude-code/testing'
 import { catalogNearMiss, catalogPublishItems, contextSql, contextSqlIds, parseCatalogVerdict } from '../hooks/register'
 
 // Rule 5 (LC-2297): Catalog & Prices may publish Products and Brands items on a PASS receipt per item;
-// every other publish stays a human click. The decision itself lives in hooks/catalog_publish.py and is
+// an article has its own rule (9, tests/article.test.ts). The decision itself lives in hooks/catalog_publish.py and is
 // proven by its --selftest (claude-mods.yml runs it; this harness cannot spawn a real process). These
 // tests pin the plumbing: which reads are recorded as evidence, what the check is handed, and how its
 // verdict maps to allow or deny.
@@ -132,7 +132,7 @@ test('a locale read, or a read bundled with another action, is not recorded', as
   expect(w.runs[0].payload.seen).toEqual({})
 })
 
-test('articles stay a human click: Blog Posts and Best Products Data publishes are denied without running the check', async ($: any, on: any) => {
+test('articles are not catalog items: Blog Posts and Best Products Data publishes are denied without running the catalog check', async ($: any, on: any) => {
   const w = world(on, { list: { [BRANDS]: [{ id: B1, fieldData: goodBrand }] } })
   await $.tool.call(read(BRANDS) as any)
   for (const coll of [BLOG, BPD]) {
@@ -141,9 +141,9 @@ test('articles stay a human click: Blog Posts and Best Products Data publishes a
   }
   const site: any = await $.tool.call({ tool: 'mcp__webflow__data_sites_tool', actions: [{ publish_site: { siteId: 's' } }] } as any)
   expect(site.deny).toContain('human click')
-  // A Brands publish riding next to a Blog Posts publish in one call is the old deny, whole.
+  // A Brands publish riding next to a Blog Posts publish in one call is refused, whole.
   const mixed: any = await $.tool.call({ tool: CMS, actions: [publish(BRANDS, [B1]).actions[0], publish(BLOG, [B1]).actions[0]] } as any)
-  expect(mixed.deny).toContain('human click')
+  expect(mixed.deny).toContain('in a call of their own')
   expect(w.runs.length).toBe(0)
   expect(published(w)).toBe(false)
 })

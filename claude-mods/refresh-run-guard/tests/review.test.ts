@@ -118,7 +118,7 @@ test('refused: never read, read before the last write, or one review of two with
   expect(w.published).toBe(0)
 })
 
-test('refused: a review beside anything else, a locale list, a site publish; articles stay a human click', async ($: any, on: any) => {
+test('refused: a review beside anything else, a locale list, a site publish; an article is not a review', async ($: any, on: any) => {
   const w = world(on)
   await $.tool.call(readItems as any)
   const two = { tool: TOOL, actions: [...publish([R1]).actions, ...publish([R2], BRANDS).actions] }
