@@ -395,11 +395,20 @@ function judgeText(judgedText: string): string | null {
   const runs = kept.some(seg => EXECUTOR.test(outsideQuotes(seg)) || COMMAND_POSITION.test(seg) || SUBSTITUTED.test(seg))
   if (!runs) return null
   const withoutGate = rest.split(/\s+/).filter(tok => !GATE_SCRIPT.test(tok)).join(' ')
-  if (PUBLISH_MARKER.test(rest) || WEBFLOW_PUBLISH_URL.test(rest) || PUBLISH_SCRIPT_NAME.test(withoutGate)) {
-    return 'This Bash command publishes to Webflow.'
-  }
-  return null
+  const hit = PUBLISH_MARKER.exec(rest) ?? WEBFLOW_PUBLISH_URL.exec(rest) ?? PUBLISH_SCRIPT_NAME.exec(withoutGate)
+  if (!hit) return null
+  // Name what set it off: a session filing an issue could not tell what to change (bbm-work#3359). An address is not
+  // quoted, because the match can run across a token on the same line.
+  const what = /^[\w.:-]+$/.test(hit[0]) ? `"${hit[0]}"` : 'a Webflow publish address'
+  return `This Bash command looks like it publishes to Webflow: it contains ${what}.`
 }
+
+// Said on every Bash refusal (bbm-work#3359). Text inside `python3 - <<'E'` is still refused on purpose: a Python program
+// CAN publish, and telling its text from its code needs a Python parser. So the refusal names the way through instead.
+// Review by 2027-03-30: if sessions still stall here after reading it, look at the cases again.
+const TEXT_ONLY =
+  'If it only writes or files text (an issue, a pull request, a note), save the text with the Write or Edit tool, ' +
+  'then send that file from a Bash call that does not repeat the text: `gh api <path> -F body=@<file>`.'
 
 // ---------- shared: Webflow action payloads -----------------------------
 
@@ -1085,8 +1094,7 @@ export const register: Register = on => {
       return {
         deny: say(
           $,
-          `${v} Publishing is a human click in the Webflow Designer, not a script (LC-1017, same rule as webflow-publish-gate). ` +
-            `${state} ${STALE_NOTE}`,
+          `${v} Publishing is a human click, not a script (LC-1017, same rule as webflow-publish-gate). ${TEXT_ONLY} ${state} ${STALE_NOTE}`,
         ),
       }
     }
