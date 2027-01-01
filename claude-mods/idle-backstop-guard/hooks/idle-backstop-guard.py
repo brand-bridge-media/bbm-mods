@@ -15,7 +15,7 @@ as it reads now: an edit counts when it changes that newest message, and an edit
 So a turn that answers a bot event silently is judged by the reply the person already has.
 
 WHICH PULL REQUESTS. Those the session subscribed to (`subscribe_pr_activity`, which every session calls right after it opens
-a PR) and those it opened through the GitHub connector, minus those the transcript shows merged, closed or unsubscribed.
+a PR) and those it opened through the GitHub connector, minus those the transcript shows merged, closed or unsubscribed since.
 Project threads have no connector and open PRs with `gh api` inside shell scripts; reading the scripts missed 2 of 3 real
 creates in a replay, the subscription missed none (bbm-work#3159). A transcript can miss a merge, so before anything is
 refused the mod asks GitHub for the live state of each one (`needs` in the first answer, `pr_states` in the second
@@ -88,7 +88,10 @@ def signal_of(text: object) -> str:
 
 _MARKUP = re.compile(r"^[\s>*_`#-]+")
 OWNER_LINE = re.compile(r"^(?:next owner|needs you)[*_`]*\s*[:\-]\s*(.+)$", re.IGNORECASE)
-NOT_AN_OWNER = {"none", "nobody", "n/a", "na", "tbd", "unknown", "?", "-", "no one", "noone"}
+NOT_AN_OWNER = {"na", "unknown", "?", "-", "noone"}
+# "NEEDS YOU: nothing" and "none for now" read as an owner line but name nobody, whatever follows the word (health#1287).
+# Only the FIRST word counts: "this session; nothing needed from you" does name an owner.
+NAMES_NOBODY = re.compile(r"(?:nothing|none|nobody|no[ -]one|no action|not needed|nil|n/a|tbd)\b", re.IGNORECASE)
 
 THREAD = "hearthbot__"
 POST = THREAD + "post_message"
@@ -101,12 +104,12 @@ CARD_ANSWERED = 'reason="decision-chosen"'
 
 
 def next_owner(reply: str) -> str | None:
-    """The owner named on a `Next owner:` or `NEEDS YOU:` line, or None. A placeholder (none, TBD, ?) names nobody."""
+    """The owner named on a `Next owner:` or `NEEDS YOU:` line, or None. A placeholder (nothing, none, TBD, ?) names nobody."""
     for ln in reply.splitlines():
         m = OWNER_LINE.match(_MARKUP.sub("", ln).strip())
         if m:
             who = re.sub(r"[*_`]", "", m.group(1)).strip().rstrip(".")
-            if len(who) >= 3 and who.lower() not in NOT_AN_OWNER:
+            if len(who) >= 3 and who.lower() not in NOT_AN_OWNER and not NAMES_NOBODY.match(who):
                 return who
     return None
 
@@ -165,34 +168,43 @@ NOT_HELD = re.compile(r"already watching|another (?:conversation|session|claude)
 
 
 def session_prs(rows: list[dict]) -> list[str]:
-    """`pr:<owner>/<repo>#<n>` for every PR this session took on and the transcript does not show merged or closed."""
-    opened: list[str] = []
-    gone: set[str] = set()
-    calls = tr.tool_calls_with_results(rows)
-    for name, inp, text in calls:
-        short = name.split("__")[-1]
-        if short == "subscribe_pr_activity":
-            m = HELD.search(text)
-            if m and not NOT_HELD.search(text):
-                opened.append(f"pr:{m.group(1)}#{m.group(2)}")
-        elif short == "create_pull_request":
-            m = PR_URL.search(text)
-            if m:
-                opened.append(f"pr:{m.group(1)}#{m.group(2)}")
-        elif short in ("merge_pull_request", "update_pull_request", "unsubscribe_pr_activity"):
-            if short == "update_pull_request" and str(inp.get("state", "")).lower() != "closed":
+    """`pr:<owner>/<repo>#<n>` for every PR this session took on and the transcript does not show merged or closed.
+
+    Read in transcript order, so the newest word on a PR wins: one unsubscribed and then subscribed again is taken on
+    again (health#1287). Re-subscribing to a merged PR is harmless: the live read on GitHub finds it closed."""
+    uses = {tid: (name, inp) for name, inp, tid in tr.tool_uses(rows)}
+    held: dict[str, None] = {}  # a dict, not a set: the refusal lists them in the order they were taken on
+    for r in rows:
+        if r.get("type") != "user":
+            continue
+        prompt = tr._is_prompt(r)
+        for b in tr._blocks(r):
+            if b.get("type") == "tool_result":
+                (name, inp), text = uses.get(b.get("tool_use_id"), ("", {})), _flat(b.get("content"))
+            elif prompt and b.get("type") == "text":
+                name, inp, text = "", {}, b.get("text") or ""
+            else:
                 continue
-            if FAILED.search(text):
-                continue  # a refused merge or close leaves the PR open
-            # A call missing owner/repo/number yields a key like `pr:None/r#7` that matches no opened PR: harmless.
-            gone.add(f"pr:{inp.get('owner')}/{inp.get('repo')}#{inp.get('pullNumber', inp.get('pull_number'))}")
-    # The merge queue merges a PR outside the session; the session learns it from a GitHub event (a ReadNotifications
-    # result or a wake), never from its own merge call. A forged line in a PR comment could only relax a reminder.
-    texts = [t for _, _, t in calls]
-    texts += [b.get("text") or "" for r in rows if tr._is_prompt(r) for b in tr._blocks(r) if b.get("type") == "text"]
-    for t in texts:
-        gone |= {f"pr:{r}#{n}" for r, n in PR_DONE.findall(t)}
-    return [k for k in dict.fromkeys(opened) if k not in gone]
+            short = name.split("__")[-1]
+            if short == "subscribe_pr_activity":
+                m = HELD.search(text)
+                if m and not NOT_HELD.search(text):
+                    held[f"pr:{m.group(1)}#{m.group(2)}"] = None
+            elif short == "create_pull_request":
+                m = PR_URL.search(text)
+                if m:
+                    held[f"pr:{m.group(1)}#{m.group(2)}"] = None
+            elif (short in ("merge_pull_request", "unsubscribe_pr_activity")
+                  or short == "update_pull_request" and str(inp.get("state", "")).lower() == "closed"):
+                if not FAILED.search(text):  # a refused merge or close leaves the PR open
+                    # A call missing owner/repo/number yields a key like `pr:None/r#7` that matches no PR: harmless.
+                    held.pop(f"pr:{inp.get('owner')}/{inp.get('repo')}#{inp.get('pullNumber', inp.get('pull_number'))}", None)
+            # The merge queue merges a PR outside the session; the session learns it from a GitHub event (a
+            # ReadNotifications result or a wake), never from its own merge call. A forged line in a PR comment could
+            # only relax a reminder.
+            for repo, n in PR_DONE.findall(text):
+                held.pop(f"pr:{repo}#{n}", None)
+    return list(held)
 
 
 # ---- the verdict ------------------------------------------------------------------------------
@@ -350,6 +362,12 @@ def _selftest() -> int:
     ck(next_owner("> **NEEDS YOU:** approve PR 7") == "approve PR 7", "a NEEDS YOU line names the operator")
     ck(next_owner("Nothing needs you: all done") is None and next_owner("The next owner is me") is None, "prose is not the line")
     ck(all(next_owner(f"Next owner: {w}") is None for w in ("none", "TBD", "?", "N/A.", "me", "")), "a placeholder names nobody")
+    for w in ("nothing", "Nothing.", "**nothing**", "nothing right now", "nothing, all done", "none for now", "nobody yet", "no one",
+              "no-one", "no action needed", "not needed", "nil", "n/a for now", "TBD later"):
+        ck(next_owner(f"Done.\nNEEDS YOU: {w}") is None, f"names nobody: {w!r}")
+    for w in ("this session, on the merge event; nothing needed from you", "Nonesuch desk", "Nils, on Monday", "approve PR 7, nothing else"):
+        ck(next_owner(f"NEEDS YOU: {w}") == w, f"still an owner: {w!r}")
+    ck(next_owner("NEEDS YOU: nothing\nNext owner: this session") == "this session", "a real line after an empty one counts")
     ck(next_owner("Next owner: TBD\nNext owner: Ann") == "Ann", "a placeholder does not hide a later real line")
     ck(next_owner("Next owner: Ann") == "Ann", "three letters are enough")
     ck(abandoned("ABANDONED BY OPERATOR\n> drop it"), "abandon marker plus quote")
@@ -410,10 +428,19 @@ def _selftest() -> int:
     ck(session_prs(one + call(gh + "update_pull_request", {**ids, "state": "closed"}, "ok")) == ["pr:o/r#2"], "its own close")
     ck(session_prs(one + call(gh + "update_pull_request", {**ids, "title": "x"}, "ok")) == ["pr:o/r#1", "pr:o/r#2"], "an ordinary update")
     ck(session_prs(one + call("mcp__x__unsubscribe_pr_activity", {"owner": "o", "repo": "r", "pull_number": 1}, "ok")) == ["pr:o/r#2"], "handed off")
+    drop = call("mcp__x__unsubscribe_pr_activity", ids, "ok")
+    ck(session_prs(one + drop + sub("o/r#1")) == ["pr:o/r#2", "pr:o/r#1"], "subscribed again after a hand-off: taken on again")
+    ck(session_prs(one + drop + sub("o/r#1", "Failed: {} not found")) == ["pr:o/r#2"], "a refused re-subscribe takes nothing on")
+    ck(session_prs(one + drop + sub("o/r#1") + drop) == ["pr:o/r#2"], "the newest word wins: handed off again")
     done = '{"outcome":"merged","pr":"o/r#2"}'
     ck(session_prs(one + call("ReadNotifications", {}, done)) == ["pr:o/r#1"], "a merge event read as a notification")
     ck(session_prs(one + ask(done.replace("merged", "closed"))) == ["pr:o/r#1"], "a close event that arrives as a prompt")
+    shut = ask(done.replace("merged", "closed"))
+    ck(session_prs(one + shut + sub("o/r#2")) == ["pr:o/r#1", "pr:o/r#2"], "reopened and subscribed again after a close event")
     ck(session_prs(one + say(done)) == ["pr:o/r#1", "pr:o/r#2"], "the session's own words merge nothing")
+    ck(session_prs(one + ask(done, isSidechain=True)) == ["pr:o/r#1", "pr:o/r#2"], "a subagent's prompt merges nothing")
+    odd = [{"type": "assistant", "message": {"content": [{"type": "tool_result", "tool_use_id": "zz", "content": done}]}}]
+    ck(session_prs(one + odd) == ["pr:o/r#1", "pr:o/r#2"], "a result block on an assistant row is not a result")
 
     # --- decide
     K, TOP = "pr:o/r#1", ses()
@@ -443,6 +470,10 @@ def _selftest() -> int:
     ck(v["verdict"] == "NOT CHECKED" and v["released"] is True, "released after three")
     ck(q(left, pr_states={K: "open"}, session=TOP, blocks=True)["verdict"] == "BLOCK" and _blocks({"blocks": True}) == 0 and _blocks({}) == 0, "odd block counts are zero")
     ck("next owner: Ann" in q(left + say("Next owner: Ann"))["reason"], "a named owner passes with no GitHub read")
+    v = q(ask() + sub("o/r#1") + say("Done.\nNEEDS YOU: nothing"), pr_states={K: "open"}, session=TOP)
+    ck(v["verdict"] == "BLOCK", "health#1287: NEEDS YOU: nothing is refused")
+    v = q(ask() + sub("o/r#1") + drop + sub("o/r#1") + say("Done."), pr_states={K: "open"}, session=TOP)
+    ck(v["verdict"] == "BLOCK" and "- o/r#1" in v["block"], "health#1287: a PR watched again is refused too")
     ck("abandoned" in q(left + say("ABANDONED BY OPERATOR\n> drop it"))["reason"], "abandoned passes")
     ck("decision card" in q(left + card())["reason"], "a waiting card passes")
     th = ask() + sub("o/r#1")
